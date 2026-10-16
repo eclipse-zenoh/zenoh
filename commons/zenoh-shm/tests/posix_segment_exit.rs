@@ -12,13 +12,17 @@
 //   ZettaScale Zenoh Team, <zenoh@zettascale.tech>
 //
 #![cfg(all(feature = "test", target_os = "linux"))]
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use static_init::destructor;
 use zenoh_shm::{
+    api::client_storage::GLOBAL_CLIENT_STORAGE,
     exit_test,
+    metadata::{descriptor::MetadataDescriptor, subscription::GLOBAL_METADATA_SUBSCRIPTION},
     posix_shm::segment::Segment,
+    reader::ShmReader,
     shm::{self, SegmentCreateError},
+    ShmBufInfo,
 };
 
 const CHILD_ENV: &str = "ZENOH_SHM_TEST_SEGMENT_AFTER_EXIT_CHILD";
@@ -32,10 +36,22 @@ struct PersistentSegment(shm::Segment<u32>);
 unsafe impl Send for PersistentSegment {}
 
 static PERSISTENT_SEGMENT: Mutex<Option<PersistentSegment>> = Mutex::new(None);
+static READER: OnceLock<ShmReader> = OnceLock::new();
+
+fn unknown_buffer_info() -> ShmBufInfo {
+    let metadata = MetadataDescriptor {
+        id: u16::MAX,
+        index: 0,
+    };
+    ShmBufInfo::new(SEGMENT_LEN.try_into().unwrap(), metadata, 0)
+}
 
 // Runs after the priority 0 destructors that finalize the SHM statics
 #[destructor(1)]
-extern "C" fn access_segments_after_statics_are_finalized() {
+extern "C" fn access_shm_after_statics_are_finalized() {
+    let Some(reader) = READER.get() else {
+        return;
+    };
     let Some(PersistentSegment(persistent)) = PERSISTENT_SEGMENT.lock().unwrap().take() else {
         return;
     };
@@ -47,8 +63,9 @@ extern "C" fn access_segments_after_statics_are_finalized() {
     shm::Segment::<u32>::ensure_not_persistent(id);
     // Unlinks the segment, as no one else holds its lock
     drop(persistent);
+    let read = reader.read_shmbuf(unknown_buffer_info());
 
-    if created.is_err() && opened.is_err() {
+    if created.is_err() && opened.is_err() && read.is_err() {
         exit_test::report_child_success(SUCCESS_MARKER);
     }
 }
@@ -78,4 +95,6 @@ fn posix_segment_access_after_exit() {
     // Initialize the SHM statics so that they are finalized at exit
     let _segment = Segment::<u32>::create(SEGMENT_LEN.try_into().unwrap()).unwrap();
     *PERSISTENT_SEGMENT.lock().unwrap() = Some(create_persistent_segment());
+    GLOBAL_METADATA_SUBSCRIPTION.read();
+    READER.get_or_init(|| ShmReader::new((*GLOBAL_CLIENT_STORAGE.read()).clone()));
 }
