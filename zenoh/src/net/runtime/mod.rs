@@ -197,7 +197,8 @@ pub(crate) struct RuntimeState {
     #[cfg(feature = "plugins")]
     plugins_manager: Mutex<PluginsManager>,
     start_conditions: Arc<StartConditions>,
-    pending_connections: tokio::sync::Mutex<HashSet<ZenohIdProto>>,
+    // A std mutex, never held across an await, so `connect`'s drop guard can clear an entry.
+    pending_connections: std::sync::Mutex<HashSet<ZenohIdProto>>,
     scouting: tokio::sync::Mutex<Option<Scouting>>,
     namespace: Option<OwnedNonWildKeyExpr>,
     #[cfg(feature = "stats")]
@@ -543,11 +544,11 @@ impl RuntimeState {
     }
 
     async fn insert_pending_connection(&self, zid: ZenohIdProto) -> bool {
-        self.pending_connections.lock().await.insert(zid)
+        zlock!(self.pending_connections).insert(zid)
     }
 
-    async fn remove_pending_connection(&self, zid: &ZenohIdProto) -> bool {
-        self.pending_connections.lock().await.remove(zid)
+    pub(super) fn remove_pending_connection(&self, zid: &ZenohIdProto) -> bool {
+        zlock!(self.pending_connections).remove(zid)
     }
 
     fn get_transports_unicast_peers(&self) -> Vec<TransportPeer> {
@@ -845,7 +846,7 @@ impl RuntimeBuilder {
                 #[cfg(feature = "plugins")]
                 plugins_manager: Mutex::new(plugins_manager),
                 start_conditions: Arc::new(StartConditions::default()),
-                pending_connections: tokio::sync::Mutex::new(HashSet::new()),
+                pending_connections: std::sync::Mutex::new(HashSet::new()),
                 scouting: tokio::sync::Mutex::new(None),
                 namespace,
                 #[cfg(feature = "stats")]
@@ -1049,10 +1050,6 @@ impl Runtime {
 
     pub(crate) async fn insert_pending_connection(&self, zid: ZenohIdProto) -> bool {
         self.state.insert_pending_connection(zid).await
-    }
-
-    pub(crate) async fn remove_pending_connection(&self, zid: &ZenohIdProto) -> bool {
-        self.state.remove_pending_connection(zid).await
     }
 
     #[cfg(feature = "stats")]

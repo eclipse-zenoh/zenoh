@@ -1076,6 +1076,12 @@ impl Runtime {
             tracing::debug!("Already connecting to {}. Ignore.", zid);
             return false;
         }
+        // Cleared however this returns: a scouting restart drops this future mid-dial, and an
+        // entry left behind would make every later attempt to `zid` "already connecting".
+        let _pending = PendingConnection {
+            runtime: self,
+            zid: *zid,
+        };
 
         const ERR: &str = "Unable to connect to newly scouted peer";
 
@@ -1102,7 +1108,6 @@ impl Runtime {
                 "Already connecting to locators of {} (connect configuration). Ignore.",
                 zid
             );
-            self.remove_pending_connection(zid).await;
             return false;
         }
 
@@ -1166,7 +1171,7 @@ impl Runtime {
             }
         }
 
-        self.remove_pending_connection(zid).await;
+        drop(_pending);
 
         if self.manager().get_transport_unicast(zid).await.is_none() {
             tracing::warn!(
@@ -1330,6 +1335,18 @@ impl Runtime {
     }
 }
 
+/// Clears `zid` from the runtime's pending connections when dropped.
+struct PendingConnection<'a> {
+    runtime: &'a Runtime,
+    zid: ZenohIdProto,
+}
+
+impl Drop for PendingConnection<'_> {
+    fn drop(&mut self) {
+        self.runtime.state.remove_pending_connection(&self.zid);
+    }
+}
+
 fn are_locators_equal(a: &[Locator], b: &[Locator]) -> bool {
     use std::collections::hash_map::RandomState;
     a.len() == b.len()
@@ -1353,7 +1370,7 @@ mod tests {
         let zid = ZenohIdProto::rand();
 
         assert!(!runtime.connect(&zid, &[]).await);
-        assert!(!runtime.remove_pending_connection(&zid).await);
+        assert!(!runtime.state.remove_pending_connection(&zid));
     }
 
     #[tokio::test]
@@ -1367,7 +1384,37 @@ mod tests {
         let locator = "tcp/localhost:12345".parse().unwrap();
 
         assert!(!runtime.connect(&zid, &[locator]).await);
-        assert!(!runtime.remove_pending_connection(&zid).await);
+        assert!(!runtime.state.remove_pending_connection(&zid));
+    }
+
+    /// A peer that accepts the TCP connection and never answers holds the dial; cancelling it, as
+    /// a scouting restart does, must not leave the peer pending.
+    #[cfg(feature = "transport_tcp")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cancelled_connect_does_not_leave_connection_pending() {
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = silent.local_addr().unwrap().port();
+        let held = tokio::spawn(async move {
+            let mut accepted = Vec::new();
+            while let Ok((stream, _)) = silent.accept().await {
+                accepted.push(stream);
+            }
+        });
+        let runtime = RuntimeBuilder::new(Config::default())
+            .build()
+            .await
+            .unwrap();
+        let zid = ZenohIdProto::rand();
+        let locator: Locator = format!("tcp/127.0.0.1:{port}").parse().unwrap();
+
+        assert!(timeout(
+            Duration::from_millis(300),
+            runtime.connect(&zid, &[locator])
+        )
+        .await
+        .is_err());
+        assert!(!runtime.state.remove_pending_connection(&zid));
+        held.abort();
     }
 
     #[tokio::test(flavor = "multi_thread")]
