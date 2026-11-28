@@ -17,13 +17,10 @@ use zenoh_protocol::core::CongestionControl;
 use zenoh_protocol::{
     core::{Priority, PriorityRange, Reliability},
     network::{NetworkMessageExt, NetworkMessageMut, NetworkMessageRef},
-    transport::close,
 };
 use zenoh_result::ZResult;
 
 use super::transport::TransportUnicastUniversal;
-#[cfg(feature = "shared-memory")]
-use crate::shm::map_zmsg_to_partner;
 use crate::unicast::transport_unicast_inner::TransportUnicastTrait;
 
 impl TransportUnicastUniversal {
@@ -83,10 +80,33 @@ impl TransportUnicastUniversal {
                 "Unable to push non droppable network message to {}. Closing transport!",
                 self.config.zid
             );
+            // Synchronously mark the transmission pipelines of this transport as disabled
+            // so that any subsequent push to this unresponsive transport fails fast with
+            // `TransportClosed` instead of blocking for another `wait_before_close` period.
+            //
+            // This is critical because the thread executing this code may be an RX runtime
+            // worker that is holding routing locks (e.g. the routing tables) while pushing
+            // declarations. If such a thread kept blocking on pushes to this transport,
+            // the close task spawned below on the same starved runtime would never get to
+            // run, leaving the whole session deadlocked
+            // (see https://github.com/eclipse-zenoh/zenoh/issues/1876 and
+            // https://github.com/eclipse-zenoh/zenoh/issues/2581).
+            {
+                let transport_links = self
+                    .links
+                    .read()
+                    .expect("reading `TransportUnicastUniversal::links` should not fail");
+                for tl in transport_links.get_links().iter() {
+                    tl.pipeline.mark_disabled();
+                }
+            }
             zenoh_runtime::ZRuntime::RX.spawn({
                 let transport = self.clone();
                 async move {
-                    if let Err(e) = transport.close(close::reason::UNRESPONSIVE).await {
+                    // Do not enqueue a Close frame on an unresponsive pipeline:
+                    // push_transport_message can wait indefinitely for a free batch,
+                    // preventing teardown from cancelling the stalled TX task.
+                    if let Err(e) = transport.delete().await {
                         tracing::error!(
                             "Error closing transport with {}: {}",
                             transport.config.zid,
@@ -108,16 +128,6 @@ impl TransportUnicastUniversal {
     #[allow(clippy::let_and_return)] // When feature "stats" is not enabled
     #[inline(always)]
     pub(crate) fn internal_schedule(&self, mut msg: NetworkMessageMut) -> ZResult<bool> {
-        #[cfg(feature = "shared-memory")]
-        if let Some(shm_context) = &self.shm_context {
-            map_zmsg_to_partner(
-                &mut msg,
-                &shm_context.shm_config,
-                &shm_context.shm_provider,
-                shm_context.policy,
-            );
-        }
-        let msg = msg.as_ref();
         let transport_links = self
             .links
             .read()
@@ -142,7 +152,7 @@ impl TransportUnicastUniversal {
             );
             // No Link found
             #[cfg(feature = "stats")]
-            self.stats.tx_observe_no_link(msg);
+            self.stats.tx_observe_no_link(msg.as_ref());
             return Ok(false);
         };
 
@@ -150,6 +160,19 @@ impl TransportUnicastUniversal {
             .get_links()
             .get(transport_link_index)
             .expect("transport link index should be valid");
+
+        #[cfg(feature = "shared-memory")]
+        let shm_handoff_transaction = self.shm_context.as_ref().map(|shm_context| {
+            crate::common::shm::interop::map_zmsg_to_partner(
+                &mut msg,
+                &shm_context.shm_config,
+                &shm_context.shm_provider,
+                &transport_link.link.shm_handoff.tx,
+                shm_context.policy,
+            )
+        });
+
+        let msg = msg.as_ref();
 
         let pipeline = transport_link.pipeline.clone();
         tracing::trace!(
@@ -199,6 +222,14 @@ impl TransportUnicastUniversal {
         drop(transport_links);
 
         let pushed = pipeline.push_network_message(msg)?;
+
+        #[cfg(feature = "shared-memory")]
+        if pushed {
+            if let Some(mut transaction) = shm_handoff_transaction {
+                transaction.commit();
+            }
+        }
+
         self.handle_push_result(
             msg,
             pushed,
