@@ -1078,7 +1078,7 @@ impl Runtime {
         }
         // Cleared however this returns: a scouting restart drops this future mid-dial, and an
         // entry left behind would make every later attempt to `zid` "already connecting".
-        let _pending = PendingConnection {
+        let pending = PendingConnection {
             runtime: self,
             zid: *zid,
         };
@@ -1171,7 +1171,7 @@ impl Runtime {
             }
         }
 
-        drop(_pending);
+        drop(pending);
 
         if self.manager().get_transport_unicast(zid).await.is_none() {
             tracing::warn!(

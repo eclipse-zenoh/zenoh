@@ -17,7 +17,7 @@ use zenoh_buffers::{
 };
 use zenoh_codec::{RCodec, WCodec, Zenoh080};
 use zenoh_protocol::{
-    core::{Locator, WhatAmIMatcher, ZenohIdProto},
+    core::{Locator, WhatAmIMatcher},
     scouting::{HelloProto, Scout, ScoutingBody, ScoutingMessage},
 };
 use zenoh_result::ZResult;
@@ -350,7 +350,14 @@ impl Scouting {
                 if hello.locators.is_empty() {
                     tracing::debug!("Received Hello with no locators: {:?}", hello);
                 } else if autoconnect.should_autoconnect(hello.zid, hello.whatami) {
-                    self.connect_peer(&hello.zid, &hello.locators).await;
+                    // A runtime task of its own, as gossip's are: a scouting restart on an
+                    // interface change then cancels the scout, not a dial half way to a transport.
+                    if let Some(runtime) = self.state.runtime.upgrade() {
+                        let dialler = runtime.clone();
+                        runtime.spawn_abortable(async move {
+                            dialler.connect_peer(&hello.zid, &hello.locators).await;
+                        });
+                    }
                 }
                 Loop::Continue
             },
@@ -471,14 +478,6 @@ impl Scouting {
 
     async fn get_cancellation_token(&self) -> CancellationToken {
         zasynclock!(self.state.cancellation_token).child_token()
-    }
-
-    async fn connect_peer(&self, zid: &ZenohIdProto, locators: &[Locator]) -> bool {
-        if let Some(runtime) = self.state.runtime.upgrade() {
-            runtime.connect_peer(zid, locators).await
-        } else {
-            false
-        }
     }
 
     fn get_hello_locators(runtime: &Runtime, peer: &SocketAddr) -> Vec<Locator> {
