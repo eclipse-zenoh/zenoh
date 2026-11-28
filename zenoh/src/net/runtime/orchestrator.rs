@@ -1417,6 +1417,90 @@ mod tests {
         held.abort();
     }
 
+    /// A router that announces new locators, as the endpoint poll does on a network change, stays
+    /// in its neighbours' link-state graph, so what is routed to it keeps arriving.
+    #[cfg(feature = "transport_tcp")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn announcing_new_locators_keeps_the_router_routed() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        fn free_port() -> u16 {
+            std::net::TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port()
+        }
+        fn router(listen: Option<u16>, connect: &[u16]) -> Config {
+            let mut config = Config::default();
+            config.insert_json5("mode", r#""router""#).unwrap();
+            let listen: Vec<String> = listen
+                .iter()
+                .map(|port| format!(r#""tcp/127.0.0.1:{port}""#))
+                .collect();
+            config
+                .insert_json5("listen/endpoints", &format!("[{}]", listen.join(",")))
+                .unwrap();
+            let connect: Vec<String> = connect
+                .iter()
+                .map(|port| format!(r#""tcp/127.0.0.1:{port}""#))
+                .collect();
+            config
+                .insert_json5("connect/endpoints", &format!("[{}]", connect.join(",")))
+                .unwrap();
+            config
+                .insert_json5("scouting/multicast/enabled", "false")
+                .unwrap();
+            config
+        }
+        async fn delivered(publisher: &crate::Session, received: &AtomicUsize) -> bool {
+            let before = received.load(Ordering::SeqCst);
+            for _ in 0..25 {
+                publisher.put("test/relocated", "x").await.unwrap();
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                if received.load(Ordering::SeqCst) > before {
+                    return true;
+                }
+            }
+            false
+        }
+
+        let (r_port, h1_port) = (free_port(), free_port());
+        let r = crate::open(router(Some(r_port), &[])).await.unwrap();
+        let h1 = crate::open(router(Some(h1_port), &[r_port])).await.unwrap();
+        let h2 = crate::open(router(None, &[r_port, h1_port])).await.unwrap();
+        let received = Arc::new(AtomicUsize::new(0));
+        let counter = received.clone();
+        let _subscriber = h1
+            .declare_subscriber("test/relocated")
+            .callback(move |_| {
+                counter.fetch_add(1, Ordering::SeqCst);
+            })
+            .await
+            .unwrap();
+        assert!(delivered(&h2, &received).await);
+
+        {
+            let runtime = h1.runtime().static_runtime().unwrap();
+            let tables = &runtime.state.router.tables;
+            let _ctrl_lock = zlock!(tables.ctrl_lock);
+            let mut tables = zwrite!(tables.tables);
+            tables
+                .hats
+                .iter_mut()
+                .for_each(|(_region, hat)| hat.update_self_locators());
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(delivered(&h2, &received).await);
+
+        h2.close().await.unwrap();
+        h1.close().await.unwrap();
+        r.close().await.unwrap();
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn scout_sender_can_multicast_on_loopback() {
         let iface = IpAddr::V4(Ipv4Addr::LOCALHOST);
