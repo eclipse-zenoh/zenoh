@@ -126,28 +126,34 @@ impl TransportUnicastLowlatency {
             self.manager.config.zid,
             self.config.zid
         );
-        // Mark the transport as no longer alive and keep the lock
-        // to avoid concurrent new_transport and closing/closed notifications
+        // Serialize link teardown with transport initialization and concurrent closes.
         let mut status_guard = self.get_status().await;
-        *status_guard = TransportStatus::Closed;
+        if matches!(*status_guard, TransportStatus::Closed) {
+            return Ok(());
+        }
 
         // Close and drop the link
         self.token.cancel();
         self.tracker.close();
         self.tracker.wait().await;
 
-        if let Some(val) = zasyncwrite!(self.link).as_ref() {
-            let _ = val.close(Some(close::reason::GENERIC)).await;
+        {
+            let mut link = zasyncwrite!(self.link);
+            if let Some(val) = link.as_ref() {
+                let _ = val.close(Some(close::reason::GENERIC)).await;
+            }
+            *link = None;
         }
         let callback = zwrite!(self.callback).take();
-        // Notify the callback that we have closed the transport
-        if let Some(cb) = callback.as_ref() {
+
+        *status_guard = TransportStatus::Closed;
+        drop(status_guard);
+
+        // The callback can reenter close. Keep the peer registered until it returns so
+        // a replacement transport cannot be opened while the old face is being closed.
+        if let Some(cb) = callback {
             cb.closed();
         }
-        // Delete the transport on the manager - this should be the last step to ensure that no new transport to the same peer can be added while we are closing this transport.
-        // We also drop the status_guard, to avoid deadlock due to different lock acquisition order in init_existing_transport unicast.
-        // The lock is no longer needed at this point, as we have already marked the transport as not alive and taken the callback to notify it of the closure.
-        drop(status_guard);
         let _ = self.manager.del_transport_unicast(&self.config.zid).await;
         Ok(())
     }

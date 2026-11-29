@@ -366,12 +366,13 @@ impl TransportManager {
             }
         }
 
-        let mut tu_guard = zasynclock!(self.state.unicast.transports)
-            .drain()
-            .map(|(_, v)| v)
-            .collect::<Vec<Arc<dyn TransportUnicastTrait>>>();
-        for tu in tu_guard.drain(..) {
-            let _ = tu.close(close::reason::GENERIC).await;
+        // Each transport removes its own entry after notifying its close callback.
+        let transports = zasynclock!(self.state.unicast.transports)
+            .values()
+            .cloned()
+            .collect::<Vec<_>>();
+        for transport in transports {
+            let _ = transport.close(close::reason::GENERIC).await;
         }
     }
 
