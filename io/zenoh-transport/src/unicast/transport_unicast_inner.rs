@@ -15,6 +15,7 @@
 use std::{fmt::DebugStruct, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
+use futures::future::BoxFuture;
 use tokio::sync::{Mutex as AsyncMutex, MutexGuard as AsyncMutexGuard};
 use zenoh_link::Link;
 use zenoh_protocol::{
@@ -56,6 +57,10 @@ pub(crate) type InitTransportResult = Result<Arc<dyn TransportUnicastTrait>, Ini
 pub(crate) enum TransportStatus {
     Uninitialized,
     Alive,
+    // Keep the link shutdown future alive if the caller stops waiting for close.
+    Closing(BoxFuture<'static, Option<Arc<dyn TransportPeerEventHandler>>>),
+    // Links are down and the close notification has been claimed. Deregistration
+    // can still be pending while the status lock is held.
     Closed,
 }
 

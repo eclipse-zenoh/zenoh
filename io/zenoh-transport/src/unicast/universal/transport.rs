@@ -166,12 +166,21 @@ impl TransportUnicastUniversal {
         }
 
         let mut status = zasynclock!(self.status);
-        if !matches!(*status, TransportStatus::Closed) {
-            let callback = self.callback.close();
+        if matches!(
+            *status,
+            TransportStatus::Uninitialized | TransportStatus::Alive
+        ) {
+            let callback = self.callback.close().cloned();
             let links = zwrite!(self.links).take();
-            for link in links {
-                let _ = link.close().await;
-            }
+            *status = TransportStatus::Closing(Box::pin(async move {
+                for link in links {
+                    let _ = link.close().await;
+                }
+                callback
+            }));
+        }
+        if let TransportStatus::Closing(shutdown) = &mut *status {
+            let callback = shutdown.await;
             *status = TransportStatus::Closed;
             if let Some(callback) = callback {
                 notify_closed(&self.status, callback.as_ref());
@@ -245,8 +254,11 @@ impl TransportUnicastUniversal {
                 Ok(status_guard)
             }
             TransportStatus::Alive => Ok(status_guard),
-            TransportStatus::Closed => {
-                let e = zerror!("Transport with peer {} is closed", self.config.zid);
+            TransportStatus::Closing(_) | TransportStatus::Closed => {
+                let e = zerror!(
+                    "Transport with peer {} is closing or closed",
+                    self.config.zid
+                );
                 tracing::trace!("{}", e);
                 Err(e.into())
             }

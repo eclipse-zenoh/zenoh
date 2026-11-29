@@ -32,6 +32,7 @@ use zenoh_protocol::{
 };
 use zenoh_result::{zerror, ZResult};
 
+use super::link::send_with_link;
 #[cfg(feature = "shared-memory")]
 use crate::common::shm::shm_context::UnicastTransportShmContext;
 use crate::{
@@ -104,26 +105,14 @@ impl TransportUnicastLowlatency {
     /*           TERMINATION             */
     /*************************************/
     pub(super) async fn finalize(&self, reason: u8) -> ZResult<()> {
-        tracing::debug!(
-            "[{}] Finalizing transport with peer: {}",
-            self.manager.config.zid,
-            self.config.zid
-        );
-
-        // Send close message on the link
-        let close = TransportMessageLowLatencyRef {
-            body: TransportBodyLowLatencyRef::Close(Close {
-                reason,
-                session: false,
-            }),
-        };
-        let _ = self.send_async(close).await;
-
-        // Terminate and clean up the transport
-        self.delete().await
+        self.delete_inner(Some(reason)).await
     }
 
     pub(super) async fn delete(&self) -> ZResult<()> {
+        self.delete_inner(None).await
+    }
+
+    async fn delete_inner(&self, reason: Option<u8>) -> ZResult<()> {
         tracing::debug!(
             "[{}] Deleting transport with peer: {}",
             self.manager.config.zid,
@@ -134,19 +123,47 @@ impl TransportUnicastLowlatency {
         }
 
         let mut status = zasynclock!(self.status);
-        if !matches!(*status, TransportStatus::Closed) {
-            self.token.cancel();
-            self.tracker.close();
-            self.tracker.wait().await;
+        if matches!(
+            *status,
+            TransportStatus::Uninitialized | TransportStatus::Alive
+        ) {
+            let token = self.token.clone();
+            let tracker = self.tracker.clone();
+            let link = self.link.clone();
+            let callback = self.callback.clone();
+            #[cfg(feature = "stats")]
+            let stats = self.link_stats.clone();
+            *status = TransportStatus::Closing(Box::pin(async move {
+                token.cancel();
+                tracker.close();
+                tracker.wait().await;
 
-            {
-                let mut link = zasyncwrite!(self.link);
-                if let Some(link) = link.as_ref() {
+                // Take the link before the network writes so a paused close
+                // does not retain its write lock.
+                let link = zasyncwrite!(link).take();
+                if let Some(link) = link {
+                    if let Some(reason) = reason {
+                        let message = TransportMessageLowLatencyRef {
+                            body: TransportBodyLowLatencyRef::Close(Close {
+                                reason,
+                                session: false,
+                            }),
+                        };
+                        let _ = send_with_link(
+                            &link.link,
+                            message,
+                            #[cfg(feature = "stats")]
+                            stats.get().unwrap(),
+                        )
+                        .await;
+                    }
                     let _ = link.close(Some(close::reason::GENERIC)).await;
                 }
-                *link = None;
-            }
-            let callback = zwrite!(self.callback).take();
+                zwrite!(callback).take()
+            }));
+        }
+        if let TransportStatus::Closing(shutdown) = &mut *status {
+            let callback = shutdown.await;
             *status = TransportStatus::Closed;
             if let Some(callback) = callback {
                 notify_closed(&self.status, callback.as_ref());
@@ -170,8 +187,11 @@ impl TransportUnicastLowlatency {
                 Ok(status_guard)
             }
             TransportStatus::Alive => Ok(status_guard),
-            TransportStatus::Closed => {
-                let e = zerror!("Transport with peer {} is closed", self.config.zid);
+            TransportStatus::Closing(_) | TransportStatus::Closed => {
+                let e = zerror!(
+                    "Transport with peer {} is closing or closed",
+                    self.config.zid
+                );
                 tracing::trace!("{}", e);
                 Err(e.into())
             }
