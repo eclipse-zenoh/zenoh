@@ -39,7 +39,10 @@ use crate::{
     unicast::{
         authentication::TransportAuthId,
         link::{LinkUnicastWithOpenAck, TransportLinkUnicastDirection},
-        transport_unicast_inner::{AddLinkResult, TransportStatus, TransportUnicastTrait},
+        transport_unicast_inner::{
+            is_notifying_closed, notify_closed, AddLinkResult, TransportStatus,
+            TransportUnicastTrait,
+        },
         universal::link::TransportLinkUnicastUniversal,
         TransportConfigUnicast,
     },
@@ -158,28 +161,25 @@ impl TransportUnicastUniversal {
             self.config.zid
         );
 
-        // Serialize link teardown with transport initialization and concurrent closes.
-        let mut status_guard = self.get_status().await;
-        if matches!(*status_guard, TransportStatus::Closed) {
+        if is_notifying_closed(&self.status) {
             return Ok(());
         }
 
-        let callback = self.callback.close();
-        // Close all the links
-        let mut links = zwrite!(self.links).take();
-        for l in links.drain(..) {
-            let _ = l.close().await;
+        let mut status = zasynclock!(self.status);
+        if !matches!(*status, TransportStatus::Closed) {
+            let callback = self.callback.close();
+            let links = zwrite!(self.links).take();
+            for link in links {
+                let _ = link.close().await;
+            }
+            *status = TransportStatus::Closed;
+            if let Some(callback) = callback {
+                notify_closed(&self.status, callback.as_ref());
+            }
         }
-
-        *status_guard = TransportStatus::Closed;
-        drop(status_guard);
-
-        // The callback can reenter close. Keep the peer registered until it returns so
-        // a replacement transport cannot be opened while the old face is being closed.
-        if let Some(cb) = callback {
-            cb.closed();
-        }
-        let _ = self.manager.del_transport_unicast(&self.config.zid).await;
+        self.manager
+            .del_transport_unicast(&self.config.zid, &self.status)
+            .await;
         Ok(())
     }
 
@@ -354,8 +354,8 @@ impl TransportUnicastTrait for TransportUnicastUniversal {
         self.callback.set(callback)
     }
 
-    async fn get_status(&self) -> AsyncMutexGuard<'_, TransportStatus> {
-        zasynclock!(self.status)
+    fn status(&self) -> &Arc<AsyncMutex<TransportStatus>> {
+        &self.status
     }
 
     fn get_zid(&self) -> ZenohIdProto {

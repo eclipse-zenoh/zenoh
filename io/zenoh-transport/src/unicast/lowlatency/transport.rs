@@ -38,7 +38,10 @@ use crate::{
     unicast::{
         authentication::TransportAuthId,
         link::{LinkUnicastWithOpenAck, TransportLinkUnicast},
-        transport_unicast_inner::{AddLinkResult, TransportStatus, TransportUnicastTrait},
+        transport_unicast_inner::{
+            is_notifying_closed, notify_closed, AddLinkResult, TransportStatus,
+            TransportUnicastTrait,
+        },
         TransportConfigUnicast,
     },
     TransportManager, TransportPeerEventHandler,
@@ -126,35 +129,32 @@ impl TransportUnicastLowlatency {
             self.manager.config.zid,
             self.config.zid
         );
-        // Serialize link teardown with transport initialization and concurrent closes.
-        let mut status_guard = self.get_status().await;
-        if matches!(*status_guard, TransportStatus::Closed) {
+        if is_notifying_closed(&self.status) {
             return Ok(());
         }
 
-        // Close and drop the link
-        self.token.cancel();
-        self.tracker.close();
-        self.tracker.wait().await;
+        let mut status = zasynclock!(self.status);
+        if !matches!(*status, TransportStatus::Closed) {
+            self.token.cancel();
+            self.tracker.close();
+            self.tracker.wait().await;
 
-        {
-            let mut link = zasyncwrite!(self.link);
-            if let Some(val) = link.as_ref() {
-                let _ = val.close(Some(close::reason::GENERIC)).await;
+            {
+                let mut link = zasyncwrite!(self.link);
+                if let Some(link) = link.as_ref() {
+                    let _ = link.close(Some(close::reason::GENERIC)).await;
+                }
+                *link = None;
             }
-            *link = None;
+            let callback = zwrite!(self.callback).take();
+            *status = TransportStatus::Closed;
+            if let Some(callback) = callback {
+                notify_closed(&self.status, callback.as_ref());
+            }
         }
-        let callback = zwrite!(self.callback).take();
-
-        *status_guard = TransportStatus::Closed;
-        drop(status_guard);
-
-        // The callback can reenter close. Keep the peer registered until it returns so
-        // a replacement transport cannot be opened while the old face is being closed.
-        if let Some(cb) = callback {
-            cb.closed();
-        }
-        let _ = self.manager.del_transport_unicast(&self.config.zid).await;
+        self.manager
+            .del_transport_unicast(&self.config.zid, &self.status)
+            .await;
         Ok(())
     }
 
@@ -188,8 +188,8 @@ impl TransportUnicastTrait for TransportUnicastLowlatency {
         *zwrite!(self.callback) = Some(callback);
     }
 
-    async fn get_status(&self) -> AsyncMutexGuard<'_, TransportStatus> {
-        zasynclock!(self.status)
+    fn status(&self) -> &Arc<AsyncMutex<TransportStatus>> {
+        &self.status
     }
 
     fn get_links(&self) -> Vec<Link> {

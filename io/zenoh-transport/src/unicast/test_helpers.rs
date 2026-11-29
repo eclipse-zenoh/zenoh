@@ -18,7 +18,7 @@ use std::{
 };
 
 use async_trait::async_trait;
-use tokio::sync::MutexGuard as AsyncMutexGuard;
+use tokio::sync::Mutex as AsyncMutex;
 use zenoh_core::zcondfeat;
 use zenoh_link::Link;
 use zenoh_protocol::{
@@ -64,8 +64,8 @@ impl fmt::Debug for MockTransportUnicastInner {
 impl TransportUnicastTrait for MockTransportUnicastInner {
     fn set_callback(&self, _callback: Arc<dyn TransportPeerEventHandler>) {}
 
-    async fn get_status(&self) -> AsyncMutexGuard<'_, TransportStatus> {
-        unimplemented!("MockTransportUnicastInner::get_status")
+    fn status(&self) -> &Arc<AsyncMutex<TransportStatus>> {
+        unimplemented!("MockTransportUnicastInner::status")
     }
 
     fn get_zid(&self) -> ZenohIdProto {

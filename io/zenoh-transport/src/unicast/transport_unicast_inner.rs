@@ -15,7 +15,7 @@
 use std::{fmt::DebugStruct, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
-use tokio::sync::MutexGuard as AsyncMutexGuard;
+use tokio::sync::{Mutex as AsyncMutex, MutexGuard as AsyncMutexGuard};
 use zenoh_link::Link;
 use zenoh_protocol::{
     core::{Bound, RegionName, WhatAmI, ZenohIdProto},
@@ -59,6 +59,29 @@ pub(crate) enum TransportStatus {
     Closed,
 }
 
+tokio::task_local! {
+    static CLOSE_NOTIFICATIONS: Vec<Arc<AsyncMutex<TransportStatus>>>;
+}
+
+pub(super) fn is_notifying_closed(status: &Arc<AsyncMutex<TransportStatus>>) -> bool {
+    CLOSE_NOTIFICATIONS
+        .try_with(|active| active.iter().any(|other| Arc::ptr_eq(other, status)))
+        .unwrap_or(false)
+}
+
+pub(super) fn notify_closed(
+    status: &Arc<AsyncMutex<TransportStatus>>,
+    callback: &dyn TransportPeerEventHandler,
+) {
+    // A synchronous close from this callback can skip the transports already being
+    // closed on its call stack. Other tasks still wait for the status lock.
+    let mut active = CLOSE_NOTIFICATIONS
+        .try_with(Clone::clone)
+        .unwrap_or_default();
+    active.push(status.clone());
+    CLOSE_NOTIFICATIONS.sync_scope(active, || callback.closed());
+}
+
 /*************************************/
 /*      UNICAST TRANSPORT TRAIT      */
 /*************************************/
@@ -69,7 +92,7 @@ pub(crate) trait TransportUnicastTrait: Send + Sync {
     /*************************************/
     fn set_callback(&self, callback: Arc<dyn TransportPeerEventHandler>);
 
-    async fn get_status(&self) -> AsyncMutexGuard<'_, TransportStatus>;
+    fn status(&self) -> &Arc<AsyncMutex<TransportStatus>>;
     fn get_zid(&self) -> ZenohIdProto;
     fn get_whatami(&self) -> WhatAmI;
     fn get_callback(&self) -> Option<Arc<dyn TransportPeerEventHandler>>;
