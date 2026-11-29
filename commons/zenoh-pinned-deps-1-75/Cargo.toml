@@ -27,6 +27,8 @@ version = { workspace = true }
 maintenance = { status = "actively-developed" }
 
 [dependencies]
+# Newer ahash releases allow getrandom 0.4, whose edition2024 manifest Cargo 1.75 cannot parse.
+ahash = { version = "=0.8.12", default-features = false }
 axum = "=0.8.4"
 axum-core = "=0.5.2"
 base64ct = "=1.6.0"
@@ -91,6 +93,7 @@ security-framework = "=3.6.0"
 
 [package.metadata.cargo-machete]
 ignored = [
+  "ahash",
   "axum",
   "axum-core",
   "base64ct",
