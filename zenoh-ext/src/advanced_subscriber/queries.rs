@@ -62,6 +62,7 @@ pub(super) struct QueryContext {
     key_expr: KeyExpr<'static>,
     target: QueryTarget,
     timeout: Duration,
+    query_cancel: zenoh::cancellation::CancellationToken,
 }
 
 impl QueryContext {
@@ -71,6 +72,7 @@ impl QueryContext {
             key_expr: state.key_expr.clone(),
             target: state.query_target,
             timeout: state.query_timeout,
+            query_cancel: state.query_cancel.clone(),
         }
     }
 
@@ -161,6 +163,7 @@ impl QueryContext {
         let _ = self
             .session
             .get(selector)
+            .cancellation_token(self.query_cancel.clone())
             .callback(move |reply: Reply| {
                 if let Ok(sample) = reply.into_result() {
                     // Reject unrelated keys before calling any handler that
@@ -301,6 +304,18 @@ pub(super) struct FragRecoveryAttempt {
 }
 
 impl FragRecoveryAttempt {
+    fn can_dispatch(&self) -> bool {
+        let states = zlock!(self.statesref);
+        states.callback.is_some()
+            && states
+                .sequenced_states
+                .peek(&self.source_id)
+                .is_some_and(|source| {
+                    Arc::ptr_eq(&source.generation, &self.generation)
+                        && !source.frag_dispatch_cancel.is_cancelled()
+                })
+    }
+
     fn complete(&self) {
         let should_recheck = {
             let states = &mut *zlock!(self.statesref);
@@ -331,6 +346,11 @@ impl FragRecoveryAttempt {
         // the first query finishes immediately, it could end the whole attempt
         // before we send the remaining queries.
         for range in &attempt.ranges {
+            // Timer-selected requests also pass here, without a queued dispatch's
+            // cancellation future. Recheck after unlocking and between ranges.
+            if !attempt.can_dispatch() {
+                break;
+            }
             let params = seq_num_range.clone()
                 + ";"
                 + &format_range("_fn", Some(range.start.into()), range.end.map(Into::into));

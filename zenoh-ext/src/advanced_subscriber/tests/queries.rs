@@ -25,14 +25,16 @@ use zenoh::{
     internal::{zlock, ztimeout},
     key_expr::KeyExpr,
     query::Queryable,
-    sample::{FragInfo, Sample, SampleBuilder, SourceInfo},
+    sample::{FragInfo, Locality, Sample, SampleBuilder, SourceInfo},
     session::EntityGlobalId,
     Config, Session, Wait,
 };
 
 use super::{FragmentRequest, QueryContext};
 use crate::{
-    advanced_subscriber::{handle_sample, tests::frag_recovery_state, State},
+    advanced_subscriber::{
+        handle_sample, runtime::declare_data_subscriber, tests::frag_recovery_state, State,
+    },
     utils::WrappingSn,
     AdvancedSubscriberBuilderExt, HistoryConfig, RecoveryConfig,
 };
@@ -281,6 +283,70 @@ impl Drop for DispatchFixture {
     fn drop(&mut self) {
         self.states.lock().unwrap().sequenced_states.clear();
     }
+}
+
+#[test]
+fn undeclare_cancels_queued_and_prepared_fragment_dispatches() {
+    let fixture = DispatchFixture::new();
+    let subscriber = declare_data_subscriber(
+        &fixture._session,
+        &fixture.key,
+        Locality::Any,
+        &fixture.states,
+    )
+    .unwrap();
+    let queued = fixture.spawn(0);
+    let (request, generation, context) = fixture.prepare(1);
+    let prepared =
+        context.fragment_query_task(&fixture.states, fixture.source_id, &generation, request);
+    // A timer can select requests before shutdown and dispatch after unlocking.
+    let (request, generation, context) = fixture.prepare(2);
+    subscriber.undeclare().wait().unwrap();
+
+    fixture.finish(queued);
+    fixture.runtime.block_on(prepared);
+    context.issue_fragments(&fixture.states, fixture.source_id, &generation, [request]);
+    // A stale ordinary query context must also reject further sends.
+    context.send_query(
+        zenoh::query::Selector::from((context.source_key(fixture.source_id), "_sn=0..0;_fn=0..0")),
+        |_| panic!("reply after undeclaration"),
+    );
+    assert!(fixture.queries.lock().unwrap().is_empty());
+    assert!(zlock!(fixture.states).sequenced_states.is_empty());
+}
+
+/// Cancellation during the first synchronous range query must stop later ranges.
+#[test]
+fn undeclare_during_fragment_dispatch_stops_remaining_ranges() {
+    let fixture = DispatchFixture::new();
+    let subscriber = declare_data_subscriber(
+        &fixture._session,
+        &fixture.key,
+        Locality::Any,
+        &fixture.states,
+    )
+    .unwrap();
+    let subscriber = Mutex::new(Some(subscriber));
+    let count = Arc::new(AtomicUsize::new(0));
+    let _closer = fixture
+        ._session
+        .declare_queryable("test/ext/dispatch/owned/@adv/**")
+        .callback({
+            let count = count.clone();
+            move |_| {
+                count.fetch_add(1, Ordering::SeqCst);
+                if let Some(subscriber) = subscriber.lock().unwrap().take() {
+                    subscriber.undeclare().wait().unwrap();
+                }
+            }
+        })
+        .wait()
+        .unwrap();
+    let (request, generation, context) = fixture.prepare(0);
+    assert_eq!(request.ranges.len(), 2);
+    context.issue_fragments(&fixture.states, fixture.source_id, &generation, [request]);
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    assert!(zlock!(fixture.states).sequenced_states.is_empty());
 }
 
 // Cancel before the first poll: the pre-created attempt must release its count.

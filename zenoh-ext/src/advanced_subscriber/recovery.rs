@@ -46,6 +46,9 @@ impl State {
     /// The last global history query has finished. Apply its delivery authority
     /// to all sources and start their periodic recovery timers.
     pub(super) fn on_initial_queries_finished(&mut self, statesref: &Arc<Mutex<State>>) {
+        if self.callback.is_none() {
+            return;
+        }
         let source_ids: Vec<_> = self.sequenced_states.iter().map(|(id, _)| *id).collect();
         for source_id in source_ids {
             self.on_history_or_sample_recovery_finished(statesref, &source_id);
@@ -108,6 +111,9 @@ impl State {
     /// This can consume existing gap-skip authority, but cannot authorize skipping
     /// wholly unseen samples. Return whether to recheck for such a gap after unlocking.
     pub(super) fn on_fragment_recovery_finished(&mut self, source_id: EntityGlobalId) -> bool {
+        if self.callback.is_none() {
+            return false;
+        }
         let Some(source) = self.sequenced_states.peek_mut(&source_id) else {
             return false;
         };
@@ -194,7 +200,7 @@ impl RepliesHandler {
     pub(super) fn periodic(statesref: &Arc<Mutex<State>>, source_id: EntityGlobalId) {
         let (context, start) = {
             let mut states = zlock!(statesref);
-            if states.global_pending_queries != 0 {
+            if states.callback.is_none() || states.global_pending_queries != 0 {
                 return;
             }
             let Some(source) = states.sequenced_states.peek_mut(&source_id) else {
@@ -227,7 +233,7 @@ impl RepliesHandler {
         source_id: EntityGlobalId,
     ) -> Option<AbortOnDropHandle<()>> {
         let period = period?;
-        let statesref = statesref.clone();
+        let statesref = Arc::downgrade(statesref);
         Some(AbortOnDropHandle::new(ZRuntime::Application.spawn(
             async move {
                 let mut interval = tokio::time::interval(period);
@@ -235,6 +241,12 @@ impl RepliesHandler {
                 interval.tick().await;
                 loop {
                     interval.tick().await;
+                    let Some(statesref) = statesref.upgrade() else {
+                        return;
+                    };
+                    if zlock!(statesref).callback.is_none() {
+                        return;
+                    }
                     Self::periodic(&statesref, source_id);
                 }
             },
@@ -260,7 +272,7 @@ impl SequencedSource {
         {
             return;
         }
-        let statesref = statesref.clone();
+        let statesref = Arc::downgrade(statesref);
         let generation = self.generation.clone();
         self.frag_recovery_task = Some(AbortOnDropHandle::new(ZRuntime::Application.spawn(
             async move {
@@ -269,8 +281,14 @@ impl SequencedSource {
                 interval.tick().await;
                 loop {
                     interval.tick().await;
+                    let Some(statesref) = statesref.upgrade() else {
+                        return;
+                    };
                     let (requests, context) = {
                         let mut states = zlock!(statesref);
+                        if states.callback.is_none() {
+                            return;
+                        }
                         let Some(source) = states.sequenced_states.peek_mut(&source_id) else {
                             return;
                         };

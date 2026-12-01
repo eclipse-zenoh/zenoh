@@ -70,6 +70,9 @@ pub(super) fn declare_data_subscriber(
 fn on_data_sample(statesref: &Arc<Mutex<State>>, sample: Sample) {
     let mut lock = zlock!(statesref);
     let states = &mut *lock;
+    if states.callback.is_none() {
+        return;
+    }
     let source_info = sample.source_info().cloned();
     let is_fragmented = sample.frag_info().is_some();
     let inserted = handle_sample(states, sample);
@@ -106,11 +109,30 @@ fn on_data_sample(statesref: &Arc<Mutex<State>>, sample: Sample) {
     }
 }
 
-/// Closing the underlying subscriber must drop the callback to close the receiver.
+/// Stop recovery and release discovery and callbacks when the data subscriber closes.
 fn on_data_subscriber_undeclare(statesref: &Mutex<State>) {
-    let mut states = statesref.lock().unwrap();
-    states.callback.take();
-    states.miss_handlers.clear();
+    let (resources, query_cancel) = {
+        let mut states = zlock!(statesref);
+        let Some(callback) = states.callback.take() else {
+            return;
+        };
+        states._gc_task.abort();
+        let resources = (
+            std::mem::replace(&mut states.sequenced_states, LruCache::unbounded()),
+            std::mem::replace(&mut states.timestamped_states, LruCache::unbounded()),
+            states.subscriber_liveliness_token.take(),
+            callback,
+            std::mem::take(&mut states.miss_handlers),
+        );
+        (resources, states.query_cancel.clone())
+    };
+    // Dropping sources cancels queued dispatches and aborts their timers.
+    // Token and callback destruction may invoke other callbacks.
+    drop(resources);
+    // Cancelling queries drops reply handlers, which acquire the state lock.
+    if let Err(error) = query_cancel.cancel().wait() {
+        tracing::warn!(%error, "Failed to cancel advanced subscriber queries");
+    }
 }
 
 pub(super) fn send_initial_history_query(
@@ -179,6 +201,9 @@ fn on_source_liveliness(
         }
     } else if sample.kind() == SampleKind::Put {
         let mut states = zlock!(statesref);
+        if states.callback.is_none() {
+            return;
+        }
         tracing::trace!(
             "AdvancedSubscriber{{key_expr: {}}}: Detect late joiner publishers with zid={}",
             states.key_expr,
@@ -205,6 +230,9 @@ fn on_timestamped_source_liveliness(
     zid: ZenohId,
 ) {
     let mut states = zlock!(statesref);
+    if states.callback.is_none() {
+        return;
+    }
     if sample.kind() == SampleKind::Delete {
         tracing::trace!(
             "AdvancedSubscriber{{key_expr: {}}}: Liveliness loss for publishers with zid={}",
@@ -247,6 +275,9 @@ fn on_sequenced_source_liveliness(
 ) {
     let mut lock = zlock!(statesref);
     let states = &mut *lock;
+    if states.callback.is_none() {
+        return;
+    }
     if sample.kind() == SampleKind::Delete {
         tracing::trace!(
             "AdvancedSubscriber{{key_expr: {}}}: Liveliness loss for publishers with zid={}",
@@ -330,6 +361,9 @@ fn on_source_heartbeat(statesref: &Arc<Mutex<State>>, sample: Sample) {
 
     let mut lock = zlock!(statesref);
     let states = &mut *lock;
+    if states.callback.is_none() {
+        return;
+    }
     let mut new = false;
     let source = states.sequenced_states.get_or_insert_mut(source_id, || {
         new = true;
@@ -389,7 +423,12 @@ pub(super) fn declare_subscriber_liveliness_token(
         .liveliness()
         .declare_token(key_expr / &suffix)
         .wait()?;
-    zlock!(statesref).subscriber_liveliness_token = Some(token);
+    let mut states = zlock!(statesref);
+    // Session closure can race subscriber construction. If it has already
+    // stopped the subscriber, drop the new token after releasing the lock.
+    if states.callback.is_some() {
+        states.subscriber_liveliness_token = Some(token);
+    }
     Ok(())
 }
 

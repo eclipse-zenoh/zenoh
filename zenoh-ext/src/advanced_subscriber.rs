@@ -557,10 +557,11 @@ struct State {
     max_pending_samples: usize,
     query_target: QueryTarget,
     query_timeout: Duration,
+    query_cancel: zenoh::cancellation::CancellationToken,
     max_fragments: u32,
     // Callback must be dropped when the underlying subscriber is undeclared
     // (for example when session is closed), in order to "close" the advanced
-    // subscriber receiver, hence the `Option`.
+    // subscriber receiver. None also marks shutdown, forbidding new recovery work.
     callback: Option<Callback<Sample>>,
     miss_handlers: HashMap<usize, Callback<Miss>>,
     subscriber_liveliness_token: Option<LivelinessToken>,
@@ -793,6 +794,7 @@ impl<Handler> AdvancedSubscriber<Handler> {
                 max_pending_samples,
                 query_target: conf.query_target,
                 query_timeout: conf.query_timeout,
+                query_cancel: Default::default(),
                 max_fragments: conf.max_fragments,
                 callback: Some(callback),
                 miss_handlers: HashMap::new(),

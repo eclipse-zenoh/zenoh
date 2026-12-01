@@ -40,6 +40,7 @@ use crate::{
 mod assembly_recovery;
 mod delivery_eviction_misses;
 mod history_query_barriers;
+mod lifecycle;
 mod metadata_config;
 mod retries_abandonment;
 
@@ -81,6 +82,7 @@ pub(super) fn frag_recovery_state(
         max_pending_samples: 10,
         query_target: QueryTarget::All,
         query_timeout: Duration::from_secs(10),
+        query_cancel: Default::default(),
         max_fragments: MAX_FRAGMENTS_DEFAULT,
         callback: Some(Callback::from(move |sample: Sample| {
             received.lock().unwrap().push(sample)
