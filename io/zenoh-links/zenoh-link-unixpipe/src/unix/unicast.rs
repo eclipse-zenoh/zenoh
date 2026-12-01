@@ -112,6 +112,10 @@ impl PipeR {
         // create, open and lock named pipe
         let pipe_file = Self::create_and_open_unique_pipe_for_read(path, access_mode).await?;
         // create async_io wrapper for pipe's file descriptor
+        // `AsyncFd::new` is deprecated since tokio 1.53.3 because it cannot check that the
+        // descriptor stays open. Here `AsyncFd` owns the `File`, so it does; `AsyncFd::register`
+        // would need tokio 1.53.3 as the minimum.
+        #[allow(deprecated)]
         let pipe = AsyncFd::new(pipe_file)?;
         Ok(Self {
             pipe,
@@ -193,6 +197,8 @@ impl PipeW {
         // create, open and lock named pipe
         let pipe_file = Self::open_unique_pipe_for_write(path)?;
         // create async_io wrapper for pipe's file descriptor
+        // Deprecated `AsyncFd::new`, sound here as in `PipeR::new`: `AsyncFd` owns the `File`.
+        #[allow(deprecated)]
         let pipe = AsyncFd::new(pipe_file)?;
         Ok(Self { pipe })
     }
