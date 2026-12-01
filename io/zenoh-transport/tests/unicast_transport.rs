@@ -376,6 +376,108 @@ impl TransportPeerEventHandler for SCClient {
     }
 }
 
+#[cfg(feature = "transport_tcp")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn independent_close_waits_for_unicast_notification() {
+    for lowlatency in [false, true] {
+        check_independent_close(lowlatency).await;
+    }
+}
+
+#[cfg(feature = "transport_tcp")]
+async fn check_independent_close(lowlatency: bool) {
+    use std::{
+        future::{poll_fn, Future},
+        sync::mpsc,
+        task::Poll,
+    };
+
+    use tokio::sync::oneshot;
+    use zenoh_transport::unicast::test_helpers::make_basic_transport_manager_builder;
+
+    struct CloseHandler(Arc<CloseNotification>);
+    struct CloseNotification(Mutex<Option<(oneshot::Sender<()>, mpsc::Receiver<()>)>>);
+
+    impl TransportEventHandler for CloseHandler {
+        fn new_unicast(
+            &self,
+            _peer: TransportPeer,
+            _transport: TransportUnicast,
+        ) -> ZResult<Arc<dyn TransportPeerEventHandler>> {
+            Ok(self.0.clone())
+        }
+
+        fn new_multicast(
+            &self,
+            _transport: TransportMulticast,
+        ) -> ZResult<Arc<dyn TransportMulticastEventHandler>> {
+            unreachable!()
+        }
+    }
+
+    impl TransportPeerEventHandler for CloseNotification {
+        fn handle_message(&self, _message: NetworkMessageMut) -> ZResult<()> {
+            Ok(())
+        }
+
+        fn new_link(&self, _link: Link) {}
+        fn del_link(&self, _link: Link) {}
+
+        fn closed(&self) {
+            let notification = self.0.lock().unwrap().take();
+            if let Some((entered, release)) = notification {
+                entered.send(()).unwrap();
+                release.recv_timeout(TIMEOUT).unwrap();
+            }
+        }
+
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+
+    let (entered, callback_entered) = oneshot::channel();
+    let (release_callback, release) = mpsc::channel();
+    let notification = Arc::new(CloseNotification(Mutex::new(Some((entered, release)))));
+    let server = TransportManager::builder()
+        .unicast(make_basic_transport_manager_builder(lowlatency))
+        .build_test(Arc::new(CloseHandler(notification)))
+        .unwrap();
+    let client = TransportManager::builder()
+        .unicast(make_basic_transport_manager_builder(lowlatency))
+        .build_test(Arc::new(SHClient))
+        .unwrap();
+    let locator = ztimeout!(server.add_listener("tcp/127.0.0.1:0".parse().unwrap())).unwrap();
+    let endpoint: EndPoint = locator.as_str().parse().unwrap();
+    let client_transport = ztimeout!(client.open_transport_unicast(endpoint.clone())).unwrap();
+    let server_transport = ztimeout!(server.get_transport_unicast(&client.zid())).unwrap();
+    let first_close = tokio::spawn({
+        let transport = server_transport.clone();
+        async move { transport.close().await }
+    });
+    ztimeout!(callback_entered).unwrap();
+
+    // Poll the independent close while the notification is held open.
+    let mut independent_close = std::pin::pin!(server_transport.close());
+    let pending = poll_fn(|cx| Poll::Ready(independent_close.as_mut().poll(cx).is_pending())).await;
+    let registered = ztimeout!(server.get_transport_unicast(&client.zid())).is_some();
+    release_callback.send(()).unwrap();
+    assert!(pending, "independent close completed during notification");
+    assert!(
+        registered,
+        "peer registration was released during notification"
+    );
+
+    ztimeout!(independent_close).unwrap();
+    assert!(ztimeout!(server.get_transport_unicast(&client.zid())).is_none());
+    ztimeout!(first_close).unwrap().unwrap();
+
+    ztimeout!(client_transport.close()).unwrap();
+    ztimeout!(client.open_transport_unicast(endpoint)).unwrap();
+    ztimeout!(client.close());
+    ztimeout!(server.close());
+}
+
 async fn open_transport_unicast(
     client_endpoints: &[EndPoint],
     server_endpoints: &[EndPoint],
