@@ -61,6 +61,8 @@ rustc-hash = "=2.1.1"
 serde_spanned = "=1.0.1"
 serde_with = "=3.14.1"
 serde_with_macros = "=3.14.1"
+# Later releases allow dirs 6, which permits edition 2024 windows-sys releases.
+shellexpand = "=3.1.0"
 static_init = { version = "=1.0.3", features = ["debug_order"] }
 tempfile = "=3.24.0"
 thiserror = "=2.0.20"
@@ -126,6 +128,7 @@ ignored = [
   "serde_spanned",
   "serde_with",
   "serde_with_macros",
+  "shellexpand",
   "static_init",
   "tempfile",
   "thiserror",
