@@ -14,8 +14,12 @@
 use std::time::{Duration, Instant};
 
 use zenoh::{
+    bytes::Encoding,
     key_expr::KeyExpr,
-    sample::{FragInfo, Sample, SampleBuilder},
+    qos::{CongestionControl, Priority, Reliability},
+    sample::{FragInfo, Sample, SampleBuilder, SourceInfo},
+    session::EntityGlobalId,
+    time::Timestamp,
 };
 
 use super::{
@@ -47,6 +51,53 @@ fn out_of_order_insert_completes() {
 
     let sample = pending.into_sample().unwrap();
     assert_eq!(sample.payload().try_to_string().unwrap().as_ref(), "ABC");
+    assert!(sample.frag_info().is_none());
+}
+
+#[test]
+fn completed_samples_preserve_publication_metadata_without_frag_info() {
+    let id = EntityGlobalId::new("1".parse().unwrap(), 7);
+    let timestamp = Timestamp::new(
+        Duration::from_secs(42).into(),
+        uhlc::ID::try_from(1u8).unwrap(),
+    );
+    for count in [1, 2] {
+        let first: Sample = SampleBuilder::put(KeyExpr::try_from("test/key").unwrap(), "ab")
+            .frag_info(FragInfo::new(count, 0))
+            .source_info(SourceInfo::new(id, 23))
+            .timestamp(timestamp)
+            .encoding(Encoding::TEXT_PLAIN)
+            .attachment("attachment")
+            .priority(Priority::InteractiveHigh)
+            .congestion_control(CongestionControl::Block)
+            .express(true)
+            .reliability(Reliability::Reliable)
+            .into();
+        let mut pending =
+            PendingSample::from_first_fragment(first.clone(), 0, count, MAX_FRAGMENTS_DEFAULT)
+                .unwrap();
+        if count == 2 {
+            pending.insert(make_sample("cd", 1, 2), 1, 2).unwrap();
+        }
+        let sample = pending.into_sample().unwrap();
+        assert!(sample.frag_info().is_none());
+        assert_eq!(
+            sample.payload().try_to_string().unwrap(),
+            if count == 1 { "ab" } else { "abcd" }
+        );
+        assert_eq!(sample.key_expr(), first.key_expr());
+        assert_eq!(sample.kind(), first.kind());
+        let info = sample.source_info().unwrap();
+        assert_eq!(*info.source_id(), id);
+        assert_eq!(info.source_sn(), 23);
+        assert_eq!(sample.timestamp(), first.timestamp());
+        assert_eq!(sample.encoding(), first.encoding());
+        assert_eq!(sample.attachment(), first.attachment());
+        assert_eq!(sample.priority(), first.priority());
+        assert_eq!(sample.congestion_control(), first.congestion_control());
+        assert_eq!(sample.express(), first.express());
+        assert_eq!(sample.reliability(), first.reliability());
+    }
 }
 
 #[test]

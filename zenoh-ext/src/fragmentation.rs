@@ -27,7 +27,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-use zenoh::{bytes::ZBytes, internal::zerror, sample::Sample, Result as ZResult};
+use zenoh::{
+    bytes::ZBytes,
+    internal::zerror,
+    sample::{Sample, SampleBuilder},
+    Result as ZResult,
+};
 
 /// Default limit on the number of fragments per publication.
 ///
@@ -283,11 +288,14 @@ impl PendingSample {
 
     /// Consume this slot and return the reassembled [`Sample`] if complete.
     pub(crate) fn into_sample(self) -> Option<Sample> {
-        match self {
-            Self::Abandoned => None,
-            Self::Whole(sample) => Some(sample),
-            Self::Fragmented(assembly) => assembly.into_sample(),
-        }
+        let sample = match self {
+            Self::Abandoned => return None,
+            Self::Whole(sample) => sample,
+            Self::Fragmented(assembly) => assembly.into_sample()?,
+        };
+        // A delivered publication may be cached and forwarded through reply_sample.
+        // It must not be interpreted as a fragment again, including count-one input.
+        Some(SampleBuilder::from(sample).frag_info(None).into())
     }
 }
 

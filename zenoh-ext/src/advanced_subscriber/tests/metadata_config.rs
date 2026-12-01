@@ -14,6 +14,54 @@
 
 use super::*;
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reassembled_sample_can_be_forwarded_as_history() {
+    let session = isolated_session().await;
+    let key = "test/ext/frag/forward";
+    let first = session.declare_subscriber(key).advanced().wait().unwrap();
+    // Only the assembled sample below is cached, so original fragments cannot
+    // conceal incorrect metadata on the forwarded publication.
+    let publisher = session
+        .declare_publisher(key)
+        .advanced()
+        .fragmentation(2)
+        .sample_miss_detection(crate::MissDetectionConfig::default())
+        .wait()
+        .unwrap();
+    publisher
+        .put("abcd")
+        .attachment("attachment")
+        .wait()
+        .unwrap();
+    let cached = ztimeout!(first.recv_async()).unwrap();
+    assert!(cached.frag_info().is_none());
+    first.undeclare().wait().unwrap();
+    let _cache = session
+        .declare_queryable(format!("{key}/@adv/**"))
+        .callback(move |query| {
+            query.reply_sample(cached.clone()).wait().unwrap();
+        })
+        .wait()
+        .unwrap();
+    let second = session
+        .declare_subscriber(key)
+        .advanced()
+        .history(HistoryConfig::default())
+        .wait()
+        .unwrap();
+    let sample = ztimeout!(second.recv_async()).unwrap();
+    assert_eq!(sample.payload().try_to_string().unwrap(), "abcd");
+    assert!(sample.frag_info().is_none());
+    assert_eq!(*sample.source_info().unwrap().source_id(), publisher.id());
+    assert_eq!(sample.source_info().unwrap().source_sn(), 0);
+    assert_eq!(
+        sample.attachment().unwrap().try_to_string().unwrap(),
+        "attachment"
+    );
+    assert!(second.try_recv().unwrap().is_none());
+    ztimeout!(session.close()).unwrap();
+}
+
 /// Explicit pending bounds override history depth; zero is rejected.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_max_pending_samples_builder() {
