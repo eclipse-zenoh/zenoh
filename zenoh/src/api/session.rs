@@ -1511,6 +1511,8 @@ impl Session {
         wire_expr.suffix.len() + namespace_len <= usize::from(ExprLen::MAX)
     }
 
+    /// Returns an error if a wire expression sent by this session does not fit in the length
+    /// prefix of the wire format (see [`Self::fits_wire`]).
     pub(crate) fn check_wire_expr(&self, wire_expr: &WireExpr) -> ZResult<()> {
         if !self.fits_wire(wire_expr) {
             bail!(

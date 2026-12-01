@@ -481,7 +481,11 @@ impl Wait for PublisherBuilder<'_, '_> {
     fn wait(mut self) -> <Self as Resolvable>::To {
         self = self.apply_qos_overwrites();
         let mut key_expr = self.key_expr?;
-        key_expr = self.session.declare_keyexpr(key_expr).wait()?;
+        // Nothing is sent on the wire for a session-local publisher, so there is no point
+        // in declaring its key expression (nor in bounding its length)
+        if self.destination != Locality::SessionLocal {
+            key_expr = self.session.declare_keyexpr(key_expr).wait()?;
+        }
         let id = self
             .session
             .declare_publisher_inner(key_expr.clone(), self.destination)?;

@@ -140,6 +140,46 @@ async fn session_local_oversized_keyexpr_is_accepted() {
     test_context.close().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn session_local_publisher_and_querier_with_oversized_keyexpr_are_accepted() {
+    zenoh::init_log_from_env_or("error");
+
+    let mut test_context = TestSessions::new();
+    let (remote, local) = test_context.open_pairs().await;
+
+    // Declaring them must not force a wire declaration of the key expression
+    let key_expr = "a".repeat(MAX_LEN + 1);
+    let subscriber = ztimeout!(local
+        .declare_subscriber(&key_expr)
+        .allowed_origin(Locality::SessionLocal))
+    .unwrap();
+    let publisher = ztimeout!(local
+        .declare_publisher(&key_expr)
+        .allowed_destination(Locality::SessionLocal))
+    .unwrap();
+    ztimeout!(publisher.put("x")).unwrap();
+    let sample = ztimeout!(subscriber.recv_async()).unwrap();
+    assert_eq!(sample.key_expr().as_str(), key_expr);
+
+    let queryable = ztimeout!(local
+        .declare_queryable(&key_expr)
+        .allowed_origin(Locality::SessionLocal))
+    .unwrap();
+    let querier = ztimeout!(local
+        .declare_querier(&key_expr)
+        .allowed_destination(Locality::SessionLocal))
+    .unwrap();
+    let replies = ztimeout!(querier.get()).unwrap();
+    let query = ztimeout!(queryable.recv_async()).unwrap();
+    ztimeout!(query.reply(&key_expr, "y")).unwrap();
+    drop(query);
+    let reply = ztimeout!(replies.recv_async()).unwrap();
+    assert_eq!(reply.result().unwrap().key_expr().as_str(), key_expr);
+
+    assert_session_usable(&local, &remote).await;
+    test_context.close().await;
+}
+
 #[cfg(feature = "unstable")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn put_with_keyexpr_oversized_by_namespace_is_rejected() {
@@ -161,5 +201,71 @@ async fn put_with_keyexpr_oversized_by_namespace_is_rejected() {
     assert!(ztimeout!(local.put(&key_expr, "x")).is_err());
 
     assert_session_usable(&local, &remote).await;
+    test_context.close().await;
+}
+
+#[cfg(feature = "unstable")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn publisher_and_querier_oversized_by_namespace_are_rejected() {
+    use zenoh_macros::nonwild_ke;
+
+    zenoh::init_log_from_env_or("error");
+
+    let mut test_context = TestSessions::new();
+    let remote = test_context.open_listener().await;
+    let mut config = test_context.get_connector_config();
+    config.namespace = Some(nonwild_ke!("ns").to_owned());
+    let local = test_context.open_connector_with_cfg(config).await;
+
+    // Fits in the length prefix on its own, but not once the namespace is prepended
+    let key_expr = "a".repeat(MAX_LEN);
+    assert!(ztimeout!(local.declare_publisher(&key_expr)).is_err());
+    assert!(ztimeout!(local.declare_querier(&key_expr)).is_err());
+
+    // The namespace is only prepended on the wire, so session-local use is unaffected
+    ztimeout!(local
+        .declare_publisher(&key_expr)
+        .allowed_destination(Locality::SessionLocal))
+    .unwrap();
+    ztimeout!(local
+        .declare_querier(&key_expr)
+        .allowed_destination(Locality::SessionLocal))
+    .unwrap();
+
+    assert_session_usable(&local, &remote).await;
+    test_context.close().await;
+}
+
+#[cfg(feature = "unstable")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reply_oversized_by_namespace_is_rejected() {
+    use zenoh_macros::nonwild_ke;
+
+    zenoh::init_log_from_env_or("error");
+
+    let mut test_context = TestSessions::new();
+    let mut config = test_context.get_listener_config("tcp/127.0.0.1:0", 1);
+    config.namespace = Some(nonwild_ke!("ns").to_owned());
+    let remote = test_context.open_listener_with_cfg(config).await;
+    let local = test_context.open_connector().await;
+
+    let queryable = ztimeout!(remote.declare_queryable("**")).unwrap();
+    tokio::time::sleep(SLEEP).await;
+
+    let replies = ztimeout!(local.get("ns/**")).unwrap();
+    let query = ztimeout!(queryable.recv_async()).unwrap();
+
+    // "ns/" and the key expression add up to exactly the maximum, one byte more is rejected
+    let key_expr = "a".repeat(MAX_LEN - "ns/".len());
+    ztimeout!(query.reply(&key_expr, "x")).unwrap();
+    let too_long = "a".repeat(MAX_LEN - "ns/".len() + 1);
+    assert!(ztimeout!(query.reply(&too_long, "x")).is_err());
+    drop(query);
+
+    let reply = ztimeout!(replies.recv_async()).unwrap();
+    assert_eq!(reply.result().unwrap().key_expr().as_str().len(), MAX_LEN);
+    assert!(ztimeout!(replies.recv_async()).is_err());
+
+    assert_session_usable(&remote, &local).await;
     test_context.close().await;
 }

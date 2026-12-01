@@ -400,7 +400,10 @@ impl StageIn {
         let codec = Zenoh080::new();
         if let Err(e) = codec.write(&mut writer, msg) {
             // The message cannot be serialized (e.g. a wire expression too long for its length
-            // prefix): restore the sequence number and drop the message
+            // prefix): restore the sequence number and drop the message. The sender gets no
+            // error, so this is only a last resort against panicking: such messages should be
+            // rejected before they reach the transport. The session does so for the key
+            // expressions it sends, but not for those that routing expands afterwards.
             tch.sn.set(sn).unwrap();
             tracing::warn!("Zenoh message dropped because it cannot be serialized: {e:?}");
             return Ok(false);
