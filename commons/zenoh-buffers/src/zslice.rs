@@ -22,7 +22,6 @@ use core::{
 use crate::{
     buffer::{Buffer, SplitBuffer},
     reader::{BacktrackableReader, DidntRead, HasReader, Reader},
-    writer::{BacktrackableWriter, DidntWrite, Writer},
     ZBuf,
 };
 
@@ -138,22 +137,42 @@ impl ZSlice {
         Arc::get_mut(&mut self.buf)?.as_any_mut().downcast_mut()
     }
 
-    // This method is internal and is only meant to be used in `ZBufWriter`.
-    // It's implemented in this module because it plays with `ZSlice` invariant,
-    // so it should stay in the same module.
-    // See https://github.com/eclipse-zenoh/zenoh/pull/1289#discussion_r1701796640
     #[inline]
-    pub(crate) fn writer(&mut self) -> Option<ZSliceWriter<'_>> {
+    pub(crate) const fn start(&self) -> usize {
+        self.start
+    }
+
+    #[inline]
+    pub(crate) const fn end(&self) -> usize {
+        self.end
+    }
+
+    #[inline]
+    pub(crate) fn is_writable(&mut self) -> bool {
+        Arc::get_mut(&mut self.buf)
+            .and_then(|b| b.as_any_mut().downcast_mut::<Vec<u8>>())
+            .is_some_and(|vec| self.end == vec.len())
+    }
+
+    // Internal helpers used by `ZBufWriter` to mutate a uniquely owned tail `Vec<u8>`
+    // while preserving the `ZSlice` invariant `self.start <= self.end <= vec.len()`.
+    #[inline]
+    pub(crate) fn writable_parts(&mut self) -> Option<(&mut Vec<u8>, &mut usize)> {
         let vec = Arc::get_mut(&mut self.buf)?
             .as_any_mut()
             .downcast_mut::<Vec<u8>>()?;
-        if self.end == vec.len() {
-            Some(ZSliceWriter {
-                vec,
-                end: &mut self.end,
-            })
-        } else {
-            None
+        (self.end == vec.len()).then_some((vec, &mut self.end))
+    }
+
+    #[inline]
+    pub(crate) fn truncate_writable(&mut self, byte: usize) {
+        if let Some(vec) =
+            Arc::get_mut(&mut self.buf).and_then(|b| b.as_any_mut().downcast_mut::<Vec<u8>>())
+        {
+            if self.end == vec.len() && byte >= self.start && byte <= self.end {
+                vec.truncate(byte);
+                self.end = byte;
+            }
         }
     }
 
@@ -172,8 +191,7 @@ impl ZSlice {
     #[inline]
     #[must_use]
     pub fn as_slice(&self) -> &[u8] {
-        // SAFETY: bounds checks are performed at `ZSlice` construction via `new()` or `subslice()`.
-        unsafe { self.buf.as_slice().get_unchecked(self.start..self.end) }
+        &self.buf.as_slice()[self.start..self.end]
     }
 
     pub fn subslice(&self, range: impl RangeBounds<usize>) -> Option<Self> {
@@ -296,62 +314,6 @@ impl SplitBuffer for ZSlice {
     }
 }
 
-#[derive(Debug)]
-pub(crate) struct ZSliceWriter<'a> {
-    vec: &'a mut Vec<u8>,
-    end: &'a mut usize,
-}
-
-impl Writer for ZSliceWriter<'_> {
-    fn write(&mut self, bytes: &[u8]) -> Result<NonZeroUsize, DidntWrite> {
-        let len = self.vec.write(bytes)?;
-        *self.end += len.get();
-        Ok(len)
-    }
-
-    fn write_exact(&mut self, bytes: &[u8]) -> Result<(), DidntWrite> {
-        if bytes.is_empty() {
-            Ok(())
-        } else {
-            self.write(bytes).map(|_| ())
-        }
-    }
-
-    fn remaining(&self) -> usize {
-        self.vec.remaining()
-    }
-
-    /// # Safety
-    ///
-    /// The `write` closure must return the number of bytes actually written to the slice,
-    /// which must be less than or equal to `len`.
-    unsafe fn with_slot<F>(&mut self, len: usize, write: F) -> Result<NonZeroUsize, DidntWrite>
-    where
-        F: FnOnce(&mut [u8]) -> usize,
-    {
-        // SAFETY: Same precondition as this function. Call to `with_slot` is safe because
-        // the requirements are passed through.
-        let len = unsafe { self.vec.with_slot(len, write) }?;
-        *self.end += len.get();
-        Ok(len)
-    }
-}
-
-impl BacktrackableWriter for ZSliceWriter<'_> {
-    type Mark = usize;
-
-    fn mark(&mut self) -> Self::Mark {
-        *self.end
-    }
-
-    fn rewind(&mut self, mark: Self::Mark) -> bool {
-        assert!(mark <= self.vec.len());
-        self.vec.truncate(mark);
-        *self.end = mark;
-        true
-    }
-}
-
 // Reader
 impl HasReader for &mut ZSlice {
     type Reader = Self;
@@ -426,9 +388,12 @@ impl BacktrackableReader for ZSlice {
     }
 
     fn rewind(&mut self, mark: Self::Mark) -> bool {
-        assert!(mark <= self.end);
-        self.start = mark;
-        true
+        if mark <= self.end {
+            self.start = mark;
+            true
+        } else {
+            false
+        }
     }
 }
 
