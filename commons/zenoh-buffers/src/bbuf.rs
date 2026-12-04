@@ -19,7 +19,6 @@ use core::{fmt, num::NonZeroUsize, option};
 use crate::{
     buffer::{Buffer, SplitBuffer},
     reader::HasReader,
-    vec,
     writer::{BacktrackableWriter, DidntWrite, HasWriter, Writer},
     ZSlice,
 };
@@ -34,7 +33,7 @@ impl BBuf {
     #[must_use]
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
-            buffer: vec::uninit(capacity).into_boxed_slice(),
+            buffer: alloc::vec![0u8; capacity].into_boxed_slice(),
             len: 0,
         }
     }
@@ -46,13 +45,11 @@ impl BBuf {
 
     #[must_use]
     pub fn as_slice(&self) -> &[u8] {
-        // SAFETY: self.len is ensured by the writer to be smaller than buffer length.
-        crate::unsafe_slice!(self.buffer, ..self.len)
+        &self.buffer[..self.len]
     }
 
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
-        // SAFETY: self.len is ensured by the writer to be smaller than buffer length.
-        crate::unsafe_slice_mut!(self.buffer, ..self.len)
+        &mut self.buffer[..self.len]
     }
 
     pub fn clear(&mut self) {
@@ -60,8 +57,7 @@ impl BBuf {
     }
 
     fn as_writable_slice(&mut self) -> &mut [u8] {
-        // SAFETY: self.len is ensured by the writer to be smaller than buffer length.
-        crate::unsafe_slice_mut!(self.buffer, self.len..)
+        &mut self.buffer[self.len..]
     }
 }
 
@@ -140,9 +136,11 @@ impl Writer for BBuf {
             return Err(DidntWrite);
         }
 
-        // SAFETY: `written` <= `len` is guaranteed by the safety contract of this function.
-        // `get_unchecked_mut(..len)` is safe because `self.remaining() >= len`.
-        let written = unsafe { write(self.as_writable_slice().get_unchecked_mut(..len)) };
+        let written = write(&mut self.as_writable_slice()[..len]);
+        assert!(
+            written <= len,
+            "with_slot callback returned {written}, exceeding slot length {len}"
+        );
         self.len += written;
 
         NonZeroUsize::new(written).ok_or(DidntWrite)
@@ -157,8 +155,12 @@ impl BacktrackableWriter for BBuf {
     }
 
     fn rewind(&mut self, mark: Self::Mark) -> bool {
-        self.len = mark;
-        true
+        if mark <= self.len {
+            self.len = mark;
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -191,10 +193,8 @@ impl<'a> HasReader for &'a BBuf {
 // From impls
 impl From<BBuf> for ZSlice {
     fn from(value: BBuf) -> Self {
-        // SAFETY: buffer length is ensured to be lesser than its capacity.
-        // unwrap_unchecked() is safe because ZSlice::new only fails if end < start,
-        // which is not the case here (0 and value.len).
-        unsafe { ZSlice::new(Arc::new(value.buffer), 0, value.len).unwrap_unchecked() }
+        ZSlice::new(Arc::new(value.buffer), 0, value.len)
+            .expect("BBuf length is always <= capacity")
     }
 }
 
