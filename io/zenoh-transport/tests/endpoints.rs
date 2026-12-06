@@ -116,6 +116,60 @@ async fn endpoint_tcp() {
     run(&endpoints).await;
 }
 
+#[cfg(feature = "transport_tcp")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn endpoint_tcp_link_selection_metadata() {
+    zenoh_util::init_log_from_env_or("error");
+    let sm = TransportManager::builder()
+        .whatami(WhatAmI::Peer)
+        .zid(ZenohIdProto::try_from([1]).unwrap())
+        .build_test(Arc::new(SH))
+        .unwrap();
+
+    // Invalid `prio` and `rel` values must be rejected when adding a listener
+    // and when opening a transport
+    for metadata in [
+        "prio=42",
+        "prio=1-9",
+        "prio=1-2-3",
+        "prio=5-3",
+        "prio=a",
+        "rel=2",
+        "rel=banana",
+    ] {
+        let e: EndPoint = format!("tcp/127.0.0.1:{}?{}", get_free_tcp_port(), metadata)
+            .parse()
+            .unwrap();
+        println!("Add {e}");
+        let err = ztimeout!(sm.add_listener(e.clone()))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("in endpoint"), "unexpected error: {err}");
+        println!("Open {e}");
+        let err = ztimeout!(sm.open_transport_unicast(e))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("in endpoint"), "unexpected error: {err}");
+    }
+
+    // Valid `prio` and `rel` values are accepted
+    let endpoints: Vec<EndPoint> = vec![
+        format!("tcp/127.0.0.1:{}?prio=1-3", get_free_tcp_port())
+            .parse()
+            .unwrap(),
+        format!("tcp/127.0.0.1:{}?prio=6", get_free_tcp_port())
+            .parse()
+            .unwrap(),
+        format!("tcp/127.0.0.1:{}?rel=0", get_free_tcp_port())
+            .parse()
+            .unwrap(),
+        format!("tcp/127.0.0.1:{}?prio=0-7;rel=1", get_free_tcp_port())
+            .parse()
+            .unwrap(),
+    ];
+    run(&endpoints).await;
+}
+
 #[cfg(feature = "transport_udp")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn endpoint_udp() {
