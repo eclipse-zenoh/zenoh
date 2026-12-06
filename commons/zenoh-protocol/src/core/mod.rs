@@ -461,6 +461,15 @@ impl FromStr for PriorityRange {
                     });
                 };
 
+                if start > end {
+                    return Err(InvalidPriorityRange::InvalidBound {
+                        message: format!(
+                            "start {} is greater than end {} in {s}",
+                            start as u8, end as u8
+                        ),
+                    });
+                }
+
                 Ok(PriorityRange::new(start..=end))
             }
             None => Ok(PriorityRange::new(start..=start)),
@@ -681,6 +690,12 @@ mod tests {
 
         assert!(PriorityRange::from_str("1-").is_err());
         assert!(PriorityRange::from_str("-5").is_err());
+        assert!(PriorityRange::from_str("5-3").is_err());
+        assert!(PriorityRange::from_str("7-0").is_err());
+        assert_eq!(
+            PriorityRange::from_str("4-4"),
+            Ok(PriorityRange::new(Priority::DataHigh..=Priority::DataHigh))
+        );
     }
 
     #[test]
