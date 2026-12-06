@@ -14,6 +14,7 @@
 use std::{
     collections::HashMap,
     fmt,
+    str::FromStr,
     sync::{
         atomic::{AtomicUsize, Ordering::SeqCst},
         Arc,
@@ -29,7 +30,7 @@ use zenoh_core::{zasynclock, zcondfeat};
 use zenoh_crypto::PseudoRng;
 use zenoh_link::*;
 use zenoh_protocol::{
-    core::{parameters, Reliability, ZenohIdProto},
+    core::{parameters, Metadata, PriorityRange, Reliability, ZenohIdProto},
     transport::{close, TransportSn},
 };
 use zenoh_result::{bail, zerror, ZResult};
@@ -435,6 +436,7 @@ impl TransportManager {
                 endpoint
             )
         }
+        validate_link_selection_metadata(&endpoint)?;
 
         let manager = self.new_link_manager_unicast(&endpoint).await?;
         // Fill and merge the endpoint configuration
@@ -872,6 +874,7 @@ impl TransportManager {
                 endpoint
             )
         }
+        validate_link_selection_metadata(&endpoint)?;
 
         // Automatically create a new link manager for the protocol if it does not exist
         let manager = self.new_link_manager_unicast(&endpoint).await?;
@@ -975,6 +978,21 @@ impl TransportManager {
                 incoming_counter.fetch_sub(1, SeqCst);
             });
     }
+}
+
+/// Checks the link selection metadata (`prio` and `rel`) of an endpoint, so that an invalid
+/// value is reported when the endpoint is configured instead of being silently ignored.
+fn validate_link_selection_metadata(endpoint: &EndPoint) -> ZResult<()> {
+    let metadata = endpoint.metadata();
+    if let Some(priorities) = metadata.get(Metadata::PRIORITIES) {
+        PriorityRange::from_str(priorities)
+            .map_err(|e| zerror!("Invalid priority range in endpoint {}: {}", endpoint, e))?;
+    }
+    if let Some(reliability) = metadata.get(Metadata::RELIABILITY) {
+        Reliability::from_str(reliability)
+            .map_err(|e| zerror!("Invalid reliability in endpoint {}: {}", endpoint, e))?;
+    }
+    Ok(())
 }
 
 #[cfg(all(feature = "test", feature = "transport_auth"))]
