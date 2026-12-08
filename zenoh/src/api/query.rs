@@ -12,7 +12,11 @@
 //   ZettaScale Zenoh Team, <zenoh@zettascale.tech>
 //
 
-use std::{collections::HashMap, error::Error, fmt::Display};
+use std::{
+    collections::{HashMap, HashSet},
+    error::Error,
+    fmt::Display,
+};
 
 use serde::Deserialize;
 #[cfg(feature = "unstable")]
@@ -234,6 +238,7 @@ impl From<Reply> for Result<Sample, ReplyError> {
 
 pub(crate) struct LivelinessQueryState {
     pub(crate) callback: Callback<Reply>,
+    pub(crate) seen_keys: HashSet<OwnedKeyExpr>,
 }
 
 pub(crate) struct QueryState {

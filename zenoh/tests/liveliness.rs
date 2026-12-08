@@ -4216,3 +4216,73 @@ async fn test_liveliness_sub_history_conflict() {
 
     test_context.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_liveliness_get_concurrent_with_history_subscriber_brokered() {
+    use std::time::Duration;
+
+    use zenoh::sample::SampleKind;
+    use zenoh_config::WhatAmI;
+
+    const TIMEOUT: Duration = Duration::from_secs(60);
+    const SLEEP: Duration = Duration::from_secs(1);
+    const LIVELINESS_KEYEXPR: &str = "test/liveliness/get/concurrent_history_sub";
+
+    zenoh_util::init_log_from_env_or("error");
+
+    let mut test_context = TestSessions::new();
+    let mut config_router = test_context.get_listener_config("tcp/127.0.0.1:0", 1);
+    config_router.set_mode(Some(WhatAmI::Router)).unwrap();
+    let _router = test_context.open_listener_with_cfg(config_router).await;
+
+    let mut config_pub = test_context.get_connector_config();
+    config_pub.set_mode(Some(WhatAmI::Client)).unwrap();
+    let client_pub = test_context.open_connector_with_cfg(config_pub).await;
+
+    let token = ztimeout!(client_pub.liveliness().declare_token(LIVELINESS_KEYEXPR)).unwrap();
+    tokio::time::sleep(SLEEP).await;
+
+    // Run several iterations with fresh client sessions to exercise the race between
+    // CurrentFuture (declare_subscriber with history=true) and Current (liveliness.get).
+    for _ in 0..10 {
+        let mut config_sub = test_context.get_connector_config();
+        config_sub.set_mode(Some(WhatAmI::Client)).unwrap();
+        let client_sub = test_context.open_connector_with_cfg(config_sub).await;
+
+        let sub = ztimeout!(client_sub
+            .liveliness()
+            .declare_subscriber(LIVELINESS_KEYEXPR)
+            .history(true))
+        .unwrap();
+
+        // Immediately issue liveliness.get without waiting for the subscriber's history reply.
+        let replies: Vec<_> = ztimeout!(client_sub.liveliness().get(LIVELINESS_KEYEXPR))
+            .unwrap()
+            .into_iter()
+            .map(|r| r.into_result().unwrap())
+            .collect();
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0].kind(), SampleKind::Put);
+        assert_eq!(replies[0].key_expr().as_str(), LIVELINESS_KEYEXPR);
+
+        // Also ensure a second liveliness.get (after the token is cached locally) returns
+        // exactly one reply (no duplicates from local cache + upstream router).
+        let replies2: Vec<_> = ztimeout!(client_sub.liveliness().get(LIVELINESS_KEYEXPR))
+            .unwrap()
+            .into_iter()
+            .map(|r| r.into_result().unwrap())
+            .collect();
+        assert_eq!(replies2.len(), 1);
+        assert_eq!(replies2[0].kind(), SampleKind::Put);
+        assert_eq!(replies2[0].key_expr().as_str(), LIVELINESS_KEYEXPR);
+
+        let sample = ztimeout!(sub.recv_async()).unwrap();
+        assert_eq!(sample.kind(), SampleKind::Put);
+        assert_eq!(sample.key_expr().as_str(), LIVELINESS_KEYEXPR);
+
+        sub.undeclare().await.unwrap();
+    }
+
+    token.undeclare().await.unwrap();
+    test_context.close().await;
+}

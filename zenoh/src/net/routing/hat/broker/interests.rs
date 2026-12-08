@@ -385,7 +385,7 @@ impl HatInterestTrait for Hat {
 
         debug_assert!(dst.region.bound().is_south());
 
-        if self.face_hat(&dst).local_tokens.contains_key(&res) {
+        if interest.mode.is_future() && self.face_hat(&dst).local_tokens.contains_key(&res) {
             tracing::debug!("Already propagated");
             return;
         }
