@@ -44,6 +44,10 @@
   /// (1250000 by default) and receive_window (unlimited by default) bound what the peer may send before this side reads it.
   /// These windows apply only to the streams of QUIC links, not to their datagrams.
   /// E.g. quic/192.168.0.1:7447#send_window=65536;stream_receive_window=32768
+  ///
+  /// For WebTransport links (wt/, built with the transport_wt feature), it is possible to trust the server's certificate
+  /// by its SHA-256 instead of a root CA, as browsers do with serverCertificateHashes (several hashes separated by ","):
+  /// E.g. wt/192.168.0.1:7447#server_certificate_hash=79e458af6f60fccfc9d28e72699970715b4e5d0d0b6834b1f82a50aba288fb7d
   connect: {
     /// timeout waiting for all endpoints connected (0: no retry, -1: infinite timeout)
     /// Accepts a single value (e.g. timeout_ms: 0)
@@ -115,6 +119,11 @@
   /// (1250000 by default) and receive_window (unlimited by default) bound what the peer may send before this side reads it.
   /// These windows apply only to the streams of QUIC links, not to their datagrams.
   /// E.g. quic/192.168.0.1:7447#send_window=65536;stream_receive_window=32768
+  ///
+  /// WebTransport listeners (wt/, built with the transport_wt feature) let web browsers open native Zenoh sessions over
+  /// HTTP/3. Without a configured listen certificate (transport/link/tls), a listener generates a self-signed one valid
+  /// for 13 days and renewed every 6, and logs its SHA-256, which browsers accept through serverCertificateHashes.
+  /// E.g. wt/0.0.0.0:7447
   listen: {
     /// timeout waiting for all listen endpoints (0: no retry, -1: infinite timeout)
     /// Accepts a single value (e.g. timeout_ms: 0)
@@ -332,7 +341,7 @@
   //       ],
   //       /// Optional list of link protocols. Transports with at least one of these links will have their qos overwritten.
   //       /// If absent, the overwrite will be applied to all transports. An empty list is invalid.
-  //       link_protocols: [ "tcp", "udp", "tls", "quic", "ws", "serial", "unixsock-stream", "unixpipe", "vsock"],
+  //       link_protocols: [ "tcp", "udp", "tls", "quic", "ws", "wt", "serial", "unixsock-stream", "unixpipe", "vsock"],
   //       /// List of message types to apply to (replies qos cannot be overwritten).
   //       messages: [
   //         "put", // put publications
@@ -396,7 +405,7 @@
   //     interfaces: [ "wlan0" ],
   //     /// Optional list of link protocols. Transports with at least one of these links will have their messages filtered.
   //     /// If absent, the rules will be applied to all transports. An empty list is invalid.
-  //     link_protocols: [ "tcp", "udp", "tls", "quic", "ws", "serial", "unixsock-stream", "unixpipe", "vsock"],
+  //     link_protocols: [ "tcp", "udp", "tls", "quic", "ws", "wt", "serial", "unixsock-stream", "unixpipe", "vsock"],
   //     /// Optional list of data flows messages will be processed on ("egress" and/or "ingress").
   //     /// If absent, the rules will be applied to both flows.
   //     flows: ["ingress", "egress"],
@@ -501,7 +510,7 @@
   //       "id": "subject4",
   //       /// link protocols can also be used to identify transports to filter messages on.
   //       /// If absent, the rules will be applied to all transports. An empty list is invalid.
-  //       link_protocols: [ "tcp", "udp", "tls", "quic", "ws", "serial", "unixsock-stream", "unixpipe", "vsock"],
+  //       link_protocols: [ "tcp", "udp", "tls", "quic", "ws", "wt", "serial", "unixsock-stream", "unixpipe", "vsock"],
   //       /// ZIDs can also be used to identify transports to filter messages on.
   //       /// NOTE: ZID is not backed by an authentication mechanism, it can only be trusted for ACL if it is
   //       ///       dynamically added/removed by eventual dedicated Zenoh mechanisms when transports are opened/closed.
@@ -536,7 +545,7 @@
   //     interfaces: [ "wlan0" ],
   //     /// Optional list of link protocols. Transports with at least one of these links will have their messages filtered.
   //     /// If absent, the rule will be applied to all transports. An empty list is invalid.
-  //     link_protocols: [ "tcp", "udp", "tls", "quic", "ws", "serial", "unixsock-stream", "unixpipe", "vsock"],
+  //     link_protocols: [ "tcp", "udp", "tls", "quic", "ws", "wt", "serial", "unixsock-stream", "unixpipe", "vsock"],
   //     /// Optional list of data flows messages will be processed on ("egress" and/or "ingress").
   //     /// If absent, the filter will be applied to both flows.
   //     flows: ["ingress", "egress"],
@@ -624,7 +633,7 @@
     link: {
       /// An optional whitelist of protocols to be used for accepting and opening sessions. If not
       /// configured, all the supported protocols are automatically whitelisted. The supported
-      /// protocols are: ["tcp" , "udp", "tls", "quic", "ws", "unixsock-stream", "vsock"] For
+      /// protocols are: ["tcp" , "udp", "tls", "quic", "ws", "wt", "unixsock-stream", "vsock"] For
       /// example, to only enable "tls" and "quic": protocols: ["tls", "quic"],
       ///
       /// Configure the zenoh TX parameters of a link

@@ -78,6 +78,10 @@ use zenoh_link_vsock::{LinkManagerUnicastVsock, VsockLocatorInspector, VSOCK_LOC
 pub use zenoh_link_ws as ws;
 #[cfg(feature = "transport_ws")]
 use zenoh_link_ws::{LinkManagerUnicastWs, WsLocatorInspector, WS_LOCATOR_PREFIX};
+#[cfg(feature = "transport_wt")]
+pub use zenoh_link_wt as wt;
+#[cfg(feature = "transport_wt")]
+use zenoh_link_wt::{LinkManagerUnicastWt, WtConfigurator, WtLocatorInspector, WT_LOCATOR_PREFIX};
 pub use zenoh_protocol::core::{EndPoint, Locator};
 use zenoh_result::{bail, ZResult};
 
@@ -93,6 +97,7 @@ pub enum LinkKind {
     UnixsockStream,
     Vscock,
     Ws,
+    Wt,
 }
 
 impl LinkKind {
@@ -120,6 +125,8 @@ impl LinkKind {
                 UNIXSOCKSTREAM_LOCATOR_PREFIX => supported_links.push(LinkKind::UnixsockStream),
                 #[cfg(feature = "transport_ws")]
                 WS_LOCATOR_PREFIX => supported_links.push(LinkKind::Ws),
+                #[cfg(feature = "transport_wt")]
+                WT_LOCATOR_PREFIX => supported_links.push(LinkKind::Wt),
                 #[cfg(feature = "transport_serial")]
                 SERIAL_LOCATOR_PREFIX => supported_links.push(LinkKind::Serial),
                 #[cfg(feature = "transport_unixpipe")]
@@ -174,6 +181,8 @@ impl TryFrom<&Locator> for LinkKind {
             UNIXSOCKSTREAM_LOCATOR_PREFIX => Ok(LinkKind::UnixsockStream),
             #[cfg(feature = "transport_ws")]
             WS_LOCATOR_PREFIX => Ok(LinkKind::Ws),
+            #[cfg(feature = "transport_wt")]
+            WT_LOCATOR_PREFIX => Ok(LinkKind::Wt),
             #[cfg(feature = "transport_serial")]
             SERIAL_LOCATOR_PREFIX => Ok(LinkKind::Serial),
             #[cfg(feature = "transport_unixpipe")]
@@ -209,6 +218,8 @@ pub const ALL_SUPPORTED_LINKS: &[LinkKind] = &[
     LinkKind::Udp,
     #[cfg(feature = "transport_ws")]
     LinkKind::Ws,
+    #[cfg(feature = "transport_wt")]
+    LinkKind::Wt,
     #[cfg(all(feature = "transport_unixsock-stream", target_family = "unix"))]
     LinkKind::UnixsockStream,
     #[cfg(feature = "transport_serial")]
@@ -233,6 +244,8 @@ pub struct LocatorInspector {
     udp_inspector: UdpLocatorInspector,
     #[cfg(feature = "transport_ws")]
     ws_inspector: WsLocatorInspector,
+    #[cfg(feature = "transport_wt")]
+    wt_inspector: WtLocatorInspector,
     #[cfg(all(feature = "transport_unixsock-stream", target_family = "unix"))]
     unixsock_stream_inspector: UnixSockStreamLocatorInspector,
     #[cfg(feature = "transport_serial")]
@@ -268,6 +281,8 @@ impl LocatorInspector {
             LinkKind::UnixsockStream => self.unixsock_stream_inspector.is_reliable(locator),
             #[cfg(feature = "transport_ws")]
             LinkKind::Ws => self.ws_inspector.is_reliable(locator),
+            #[cfg(feature = "transport_wt")]
+            LinkKind::Wt => self.wt_inspector.is_reliable(locator),
             #[cfg(feature = "transport_serial")]
             LinkKind::Serial => self.serial_inspector.is_reliable(locator),
             #[cfg(feature = "transport_unixpipe")]
@@ -297,6 +312,8 @@ impl LocatorInspector {
             LinkKind::UnixsockStream => self.unixsock_stream_inspector.is_multicast(locator).await,
             #[cfg(feature = "transport_ws")]
             LinkKind::Ws => self.ws_inspector.is_multicast(locator).await,
+            #[cfg(feature = "transport_wt")]
+            LinkKind::Wt => self.wt_inspector.is_multicast(locator).await,
             #[cfg(feature = "transport_serial")]
             LinkKind::Serial => self.serial_inspector.is_multicast(locator).await,
             #[cfg(feature = "transport_unixpipe")]
@@ -320,6 +337,8 @@ pub struct LinkConfigurator {
     tls_inspector: TlsConfigurator,
     #[cfg(feature = "transport_unixpipe")]
     unixpipe_inspector: UnixPipeConfigurator,
+    #[cfg(feature = "transport_wt")]
+    wt_inspector: WtConfigurator,
 }
 
 impl fmt::Debug for LinkConfigurator {
@@ -373,6 +392,10 @@ impl LinkConfigurator {
                 self.unixpipe_inspector.inspect_config(config),
             );
         }
+        #[cfg(feature = "transport_wt")]
+        {
+            insert_config(LinkKind::Wt, self.wt_inspector.inspect_config(config));
+        }
         (configs, errors)
     }
 }
@@ -410,6 +433,8 @@ impl LinkManagerBuilderUnicast {
             )),
             #[cfg(feature = "transport_ws")]
             LinkKind::Ws => Ok(std::sync::Arc::new(LinkManagerUnicastWs::new(_manager))),
+            #[cfg(feature = "transport_wt")]
+            LinkKind::Wt => Ok(std::sync::Arc::new(LinkManagerUnicastWt::new(_manager))),
             #[cfg(feature = "transport_serial")]
             LinkKind::Serial => Ok(std::sync::Arc::new(LinkManagerUnicastSerial::new(_manager))),
             #[cfg(feature = "transport_unixpipe")]

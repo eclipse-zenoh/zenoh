@@ -327,6 +327,7 @@ pub enum InterceptorLink {
     UnixsockStream,
     Vsock,
     Ws,
+    Wt,
 }
 
 impl std::fmt::Display for InterceptorLink {

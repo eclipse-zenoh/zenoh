@@ -28,6 +28,7 @@ version = { workspace = true }
 [features]
 default = ["zenoh/default"]
 shared-memory = ["zenoh/shared-memory"]
+transport_wt = ["zenoh/transport_wt"]
 
 [dependencies]
 clap = { workspace = true, features = ["derive"] }

@@ -194,9 +194,10 @@
 //!   Enable multiple link connection for unicast transports. Maximum number of connections is configurable in [`Config`]
 //!
 //! * `transport_quic`, `transport_quic_datagram`, `transport_serial`, `transport_tcp`, `transport_tls`,
-//!   `transport_udp`, `transport_unixpipe`, `transport_unixsock-stream`, `transport_vsock`, `transport_ws`
+//!   `transport_udp`, `transport_unixpipe`, `transport_unixsock-stream`, `transport_vsock`, `transport_ws`,
+//!   `transport_wt`
 //!
-//!   Enable specific transports
+//!   Enable specific transports. `transport_wt` (WebTransport, for web browsers) requires Rust 1.88.
 //!
 //! * `unstable`
 //!
@@ -266,6 +267,7 @@ pub const FEATURES: &str = zenoh_util::concat_enabled_features!(
         "transport_udp",
         "transport_unixsock-stream",
         "transport_ws",
+        "transport_wt",
         "transport_vsock",
         "unstable",
         "default"
