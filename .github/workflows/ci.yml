@@ -103,6 +103,14 @@ jobs:
         with:
           cache-bin: false
 
+      - name: Resolve fresh Windows dependencies with Rust 1.75.0
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Remove-Item ci/zenoh-1-75/Cargo.lock -ErrorAction SilentlyContinue
+          cargo +1.75.0 metadata --format-version 1 --manifest-path ci/zenoh-1-75/Cargo.toml --filter-platform x86_64-pc-windows-msvc | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Check zenoh with rust 1.75.0
         run: cargo +1.75.0 check --release --manifest-path ci/zenoh-1-75/Cargo.toml
 
