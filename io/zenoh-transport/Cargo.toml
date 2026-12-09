@@ -52,6 +52,7 @@ transport_unixpipe = ["zenoh-link/transport_unixpipe"]
 transport_unixsock-stream = ["zenoh-link/transport_unixsock-stream"]
 transport_vsock = ["zenoh-link/transport_vsock"]
 transport_ws = ["zenoh-link/transport_ws"]
+transport_wt = ["zenoh-link/transport_wt"]
 unstable = ["zenoh-config/unstable", "zenoh-protocol/unstable"]
 uring = ["zenoh-link/uring", "zenoh-uring"]
 

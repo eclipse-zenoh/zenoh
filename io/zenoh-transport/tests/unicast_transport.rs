@@ -163,7 +163,8 @@ R+IdLiXcyIkg0m9N8I17p0ljCSkbrgGMD3bbePRTfg==
 #[cfg(any(
     feature = "transport_tls",
     feature = "transport_quic",
-    feature = "transport_quic_datagram"
+    feature = "transport_quic_datagram",
+    feature = "transport_wt"
 ))]
 const SERVER_KEY: &str = "-----BEGIN RSA PRIVATE KEY-----
 MIIEpAIBAAKCAQEAmDCySqKHPmEZShDH3ldPaV/Zsh9+HlHFLk9H10vJZj5WfzVu
@@ -196,7 +197,8 @@ ESElGO6qXEA821RpQp+2+uhL90+iC294cPqlS5LDmvTMypVDHzrxPQ==
 #[cfg(any(
     feature = "transport_tls",
     feature = "transport_quic",
-    feature = "transport_quic_datagram"
+    feature = "transport_quic_datagram",
+    feature = "transport_wt"
 ))]
 const SERVER_CERT: &str = "-----BEGIN CERTIFICATE-----
 MIIDLjCCAhagAwIBAgIIW1mAtJWJAJYwDQYJKoZIhvcNAQELBQAwIDEeMBwGA1UE
@@ -222,7 +224,8 @@ PQ4=
 #[cfg(any(
     feature = "transport_tls",
     feature = "transport_quic",
-    feature = "transport_quic_datagram"
+    feature = "transport_quic_datagram",
+    feature = "transport_wt"
 ))]
 const SERVER_CA: &str = "-----BEGIN CERTIFICATE-----
 MIIDSzCCAjOgAwIBAgIITcwv1N10nqEwDQYJKoZIhvcNAQELBQAwIDEeMBwGA1UE
@@ -252,10 +255,18 @@ const SLEEP_COUNT: Duration = Duration::from_millis(10);
 const MSG_COUNT: usize = 1_000;
 const MSG_SIZE_ALL: [usize; 3] = [1_024, 131_072, 100 * 1024 * 1024];
 // One datagram per send without UDP segmentation offload: 100 MiB messages exceed the CI time budget.
-#[cfg(any(feature = "transport_udp", feature = "transport_quic"))]
+#[cfg(any(
+    feature = "transport_udp",
+    feature = "transport_quic",
+    feature = "transport_wt"
+))]
 const MSG_SIZE_NO_SEGMENTATION_OFFLOAD: [usize; 2] = [1_024, 131_072];
 // Windows of tens of KiB turn a 100 MiB message into thousands of waits for credit.
-#[cfg(any(feature = "transport_udp", feature = "transport_quic"))]
+#[cfg(any(
+    feature = "transport_udp",
+    feature = "transport_quic",
+    feature = "transport_wt"
+))]
 const MSG_SIZE_SMALL_WINDOWS: [usize; 2] = [1_024, 131_072];
 #[cfg(any(
     feature = "transport_tcp",
@@ -1287,6 +1298,45 @@ async fn transport_unicast_quic_only_server() {
         Channel {
             priority: Priority::RealTime,
             reliability: Reliability::BestEffort,
+        },
+    ];
+    // Run
+    let endpoints = vec![endpoint];
+    run_with_universal_transport(&endpoints, &endpoints, &channel, &MSG_SIZE_ALL).await;
+}
+
+#[cfg(feature = "transport_wt")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn transport_unicast_wt_only() {
+    use zenoh_link_commons::tls::config::*;
+
+    zenoh_util::init_log_from_env_or("error");
+    // Define the locator
+    let mut endpoint: EndPoint = format!("wt/localhost:{}", get_free_udp_port())
+        .parse()
+        .unwrap();
+    endpoint
+        .config_mut()
+        .extend_from_iter(
+            [
+                (TLS_ROOT_CA_CERTIFICATE_RAW, SERVER_CA),
+                (TLS_LISTEN_CERTIFICATE_RAW, SERVER_CERT),
+                (TLS_LISTEN_PRIVATE_KEY_RAW, SERVER_KEY),
+            ]
+            .iter()
+            .copied(),
+        )
+        .unwrap();
+
+    // Define the reliability and congestion control
+    let channel = [
+        Channel {
+            priority: Priority::DEFAULT,
+            reliability: Reliability::Reliable,
+        },
+        Channel {
+            priority: Priority::RealTime,
+            reliability: Reliability::Reliable,
         },
     ];
     // Run

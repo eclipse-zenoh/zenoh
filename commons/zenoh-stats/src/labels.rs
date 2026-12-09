@@ -216,6 +216,7 @@ impl LinkLabels {
             "quic",
             "unixsock-stream",
             "ws",
+            "wt",
             "serial",
             "unixpipe",
             "vsock",

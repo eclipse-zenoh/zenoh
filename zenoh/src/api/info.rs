@@ -335,9 +335,12 @@ pub struct Link {
 impl Link {
     pub(crate) fn new(zid: ZenohId, link: &zenoh_link_commons::Link, is_qos: bool) -> Self {
         let auth_identifier = match &link.auth_identifier {
-            LinkAuthId::Tls(Some(s)) | LinkAuthId::Quic(Some(s)) => Some(s.clone()),
+            LinkAuthId::Tls(Some(s)) | LinkAuthId::Quic(Some(s)) | LinkAuthId::Wt(Some(s)) => {
+                Some(s.clone())
+            }
             LinkAuthId::Tls(None)
             | LinkAuthId::Quic(None)
+            | LinkAuthId::Wt(None)
             | LinkAuthId::Tcp
             | LinkAuthId::Udp
             | LinkAuthId::Serial

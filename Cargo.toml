@@ -51,6 +51,7 @@ members = [
   "io/zenoh-links/zenoh-link-unixsock_stream/",
   "io/zenoh-links/zenoh-link-vsock/",
   "io/zenoh-links/zenoh-link-ws/",
+  "io/zenoh-links/zenoh-link-wt/",
   "io/zenoh-transport",
   "plugins/zenoh-backend-example",
   "plugins/zenoh-backend-traits",
@@ -226,6 +227,11 @@ windows-sys = { version = "0.61.2", features = [
   "Win32_Networking_WinSock",
   "Win32_System_IO",
 ] }
+wtransport = { version = "0.7.2", default-features = false, features = [
+  "quinn",
+  "ring",
+  "self-signed",
+] } # The WebTransport link (zenoh-link-wt): rustls with ring, as the other TLS links
 x509-parser = "0.18.0"
 z-serial = "0.3.1"
 zenoh = { version = "=1.10.2", path = "zenoh", default-features = false }
@@ -250,6 +256,7 @@ zenoh-link-unixpipe = { version = "=1.10.2", path = "io/zenoh-links/zenoh-link-u
 zenoh-link-unixsock_stream = { version = "=1.10.2", path = "io/zenoh-links/zenoh-link-unixsock_stream" }
 zenoh-link-vsock = { version = "=1.10.2", path = "io/zenoh-links/zenoh-link-vsock" }
 zenoh-link-ws = { version = "=1.10.2", path = "io/zenoh-links/zenoh-link-ws" }
+zenoh-link-wt = { version = "=1.10.2", path = "io/zenoh-links/zenoh-link-wt" }
 zenoh-macros = { version = "=1.10.2", path = "commons/zenoh-macros" }
 zenoh-plugin-trait = { version = "=1.10.2", path = "plugins/zenoh-plugin-trait", default-features = false }
 zenoh-protocol = { version = "=1.10.2", path = "commons/zenoh-protocol", default-features = false }

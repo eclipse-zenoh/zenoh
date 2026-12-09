@@ -701,6 +701,13 @@ pub struct QuicAuthId {
     auth_value: Option<String>,
 }
 
+impl QuicAuthId {
+    /// The common name of the peer's certificate, if it presented one.
+    pub fn common_name(&self) -> Option<&str> {
+        self.auth_value.as_deref()
+    }
+}
+
 impl Debug for QuicAuthId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(

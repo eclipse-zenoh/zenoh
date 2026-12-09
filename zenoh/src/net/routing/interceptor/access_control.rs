@@ -740,7 +740,7 @@ impl InterceptorFactoryTrait for AclEnforcer {
                 LinkAuthId::Tls(value) => {
                     cert_common_names.push(value.as_ref().map(|v| CertCommonName(v.clone())));
                 }
-                LinkAuthId::Quic(value) => {
+                LinkAuthId::Quic(value) | LinkAuthId::Wt(value) => {
                     cert_common_names.push(value.as_ref().map(|v| CertCommonName(v.clone())));
                 }
                 _ => {}
