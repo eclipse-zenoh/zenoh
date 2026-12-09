@@ -12,7 +12,7 @@
 //   ZettaScale Zenoh Team, <zenoh@zettascale.tech>
 //
 use std::{
-    collections::{hash_map::Entry, HashMap},
+    collections::{hash_map::Entry, HashMap, HashSet},
     convert::TryInto,
     fmt, hint,
     mem::{self, ManuallyDrop},
@@ -2937,9 +2937,13 @@ impl Session {
 
         tracing::trace!("Register liveliness query {}", id);
         let wexpr = key_expr.to_wire(self).to_owned();
-        state
-            .liveliness_queries
-            .insert(id, LivelinessQueryState { callback });
+        state.liveliness_queries.insert(
+            id,
+            LivelinessQueryState {
+                callback,
+                seen_keys: HashSet::new(),
+            },
+        );
         drop(state);
 
         primitives.send_interest(&mut Interest {
@@ -3219,28 +3223,30 @@ impl Primitives for WeakSession {
                 {
                     Ok(key_expr) => {
                         if let Some(interest_id) = msg.interest_id {
-                            if let Some(query) = state.liveliness_queries.get(&interest_id) {
-                                let reply = Reply {
-                                    result: Ok(Sample {
-                                        key_expr,
-                                        payload: ZBytes::new(),
-                                        kind: SampleKind::Put,
-                                        encoding: Encoding::default(),
-                                        timestamp: None,
-                                        qos: QoS::default(),
+                            if let Some(query) = state.liveliness_queries.get_mut(&interest_id) {
+                                if query.seen_keys.insert(key_expr.clone().into()) {
+                                    let reply = Reply {
+                                        result: Ok(Sample {
+                                            key_expr,
+                                            payload: ZBytes::new(),
+                                            kind: SampleKind::Put,
+                                            encoding: Encoding::default(),
+                                            timestamp: None,
+                                            qos: QoS::default(),
+                                            #[cfg(feature = "unstable")]
+                                            reliability: Reliability::Reliable,
+                                            #[cfg(feature = "unstable")]
+                                            source_info: None,
+                                            attachment: None,
+                                            #[cfg(feature = "unstable")]
+                                            timestamp_stack: None,
+                                        }),
                                         #[cfg(feature = "unstable")]
-                                        reliability: Reliability::Reliable,
-                                        #[cfg(feature = "unstable")]
-                                        source_info: None,
-                                        attachment: None,
-                                        #[cfg(feature = "unstable")]
-                                        timestamp_stack: None,
-                                    }),
-                                    #[cfg(feature = "unstable")]
-                                    replier_id: None,
-                                };
+                                        replier_id: None,
+                                    };
 
-                                query.callback.call(reply);
+                                    query.callback.call(reply);
+                                }
                                 return;
                             }
                         }
