@@ -1069,6 +1069,37 @@ async fn advanced_subscriber_does_not_prevent_session_to_be_closed_when_dropped(
     assert!(ztimeout!(subscriber.recv_async()).is_err());
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn advanced_publisher_with_oversized_derived_keyexpr_is_rejected() {
+    const SLEEP: Duration = Duration::from_secs(1);
+
+    zenoh_util::init_log_from_env_or("error");
+
+    let (peer1, peer2) = create_peer_pair().await;
+    let liveliness_subscriber = ztimeout!(peer2.liveliness().declare_subscriber("**")).unwrap();
+    let subscriber = ztimeout!(peer2.declare_subscriber("**")).unwrap();
+    tokio::time::sleep(SLEEP).await;
+
+    // The key expression fits in the length prefix, but the cache queryable, the liveliness token
+    // and the heartbeat publisher are declared on it with a suffix appended
+    let key_expr = "a".repeat(usize::from(u16::MAX));
+    assert!(ztimeout!(peer1
+        .declare_publisher(&key_expr)
+        .cache(CacheConfig::default())
+        .publisher_detection()
+        .sample_miss_detection(MissDetectionConfig::default().heartbeat(Duration::from_secs(1))))
+    .is_err());
+
+    // Nothing must be visible to the other peer, and the session must still be usable
+    tokio::time::sleep(SLEEP).await;
+    assert!(liveliness_subscriber.try_recv().unwrap().is_none());
+    assert!(subscriber.try_recv().unwrap().is_none());
+
+    ztimeout!(peer1.put("test/advanced/oversized", "ok")).unwrap();
+    let sample = ztimeout!(subscriber.recv_async()).unwrap();
+    assert_eq!(sample.payload().try_to_string().unwrap(), "ok");
+}
+
 async fn create_peer_pair() -> (Session, Session) {
     let locator = format!("tcp/127.0.0.1:{}", zenoh_test::get_free_tcp_port());
     let locator = locator.as_str();
