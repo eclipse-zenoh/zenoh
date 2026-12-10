@@ -23,6 +23,7 @@
 //! that blocks delivery.
 
 use std::{
+    mem,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -396,12 +397,12 @@ impl FragmentAssembly {
             return None;
         }
         let mut iter = self.frags.into_iter();
-        let first = iter.next()??;
+        let mut first = iter.next()??;
         let mut payload = ZBytes::writer();
-        payload.append(first.payload().clone());
+        payload.append(mem::take(first.payload_mut()));
         for frag in iter {
-            let frag = frag?;
-            payload.append(frag.payload().clone());
+            let mut frag = frag.expect("complete assembly contains every fragment");
+            payload.append(mem::take(frag.payload_mut()));
         }
         Some(first.with_payload(payload.finish()))
     }

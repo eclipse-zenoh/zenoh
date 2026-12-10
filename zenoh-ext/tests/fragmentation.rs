@@ -369,16 +369,18 @@ async fn test_fragmentation_multislice_payload() {
         .sample_miss_detection(MissDetectionConfig::default()))
     .unwrap();
 
-    // 24 bytes across two slices, fragmentation(4) -> 6 fragments.
-    let mut writer = zenoh::bytes::ZBytes::writer();
-    writer.append(zenoh::bytes::ZBytes::from("abcdefghijklmnop"));
-    writer.append(zenoh::bytes::ZBytes::from("qrstuvwx"));
-    let payload = writer.finish();
-    ztimeout!(publ.put(payload.clone())).unwrap();
+    // Test both an aligned slice boundary and one inside a fragment.
+    for (first, second) in [("abcdefghijklmnop", "qrstuvwx"), ("ab", "cdefg")] {
+        let mut writer = zenoh::bytes::ZBytes::writer();
+        writer.append(first.into());
+        writer.append(second.into());
+        let payload = writer.finish();
+        ztimeout!(publ.put(payload.clone())).unwrap();
 
-    let sample = ztimeout!(sub.recv_async()).unwrap();
-    assert_eq!(sample.payload(), &payload);
-    assert!(sub.try_recv().unwrap().is_none());
+        let sample = ztimeout!(sub.recv_async()).unwrap();
+        assert_eq!(sample.payload(), &payload);
+        assert!(sub.try_recv().unwrap().is_none());
+    }
 
     // 4 bytes across two slices, exactly at the threshold: single sample.
     let mut writer = zenoh::bytes::ZBytes::writer();

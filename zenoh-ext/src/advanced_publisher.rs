@@ -25,6 +25,7 @@ use zenoh::{
     bytes::{Encoding, OptionZBytes, ZBytes},
     internal::{
         bail,
+        buffers::ZBuf,
         runtime::ZRuntime,
         traits::{
             EncodingBuilderTrait, FragInfoBuilderTrait, QoSBuilderTrait, SampleBuilderTrait,
@@ -879,46 +880,86 @@ impl<P> Resolvable for AdvancedPublicationBuilder<'_, P> {
     type To = ZResult<()>;
 }
 
+fn fragment_payloads(payload: &ZBuf, size: usize) -> impl Iterator<Item = ZBytes> + '_ {
+    debug_assert!(size > 0);
+    let mut slices = payload.zslices().filter(|slice| !slice.is_empty());
+    let mut current = slices.next();
+    let mut offset = 0;
+    std::iter::from_fn(move || {
+        current?;
+        let mut fragment = ZBuf::empty();
+        let mut remaining = size;
+        while let Some(slice) = current {
+            let len = remaining.min(slice.len() - offset);
+            let end = offset + len;
+            fragment.push_zslice(
+                slice
+                    .subslice(offset..end)
+                    .expect("fragment range fits in the source slice"),
+            );
+            if end == slice.len() {
+                current = slices.next();
+                offset = 0;
+            } else {
+                offset = end;
+            }
+            remaining -= len;
+            if remaining == 0 {
+                break;
+            }
+        }
+        Some(fragment.into())
+    })
+}
+
 impl<'a> AdvancedPublisherPutBuilder<'a> {
-    fn prepare_fragments(
+    fn publish_fragments(
         publisher: &AdvancedPublisher<'_>,
-        publication: &PublisherPutBuilder<'a>,
+        mut publication: PublisherPutBuilder<'a>,
+        payload_len: usize,
         size: usize,
-    ) -> ZResult<Vec<PublisherPutBuilder<'a>>> {
-        // `to_bytes` is only called if fragmentation is necessary,
-        // to avoid copy for small messages.
-        let bytes = publication.payload_ref().to_bytes();
+    ) -> ZResult<()> {
         // NOTE: this consumes a sequence number even if the
         // publication is refused, leaving a gap that subscribers will
         // account for.
-        let frag_count = fragment_count(bytes.len(), size).map_err(|e| {
+        let frag_count = fragment_count(payload_len, size).map_err(|e| {
             zerror!(
                 "AdvancedPublisher{{key_expr: {}}}: {e}",
                 publisher.key_expr()
             )
         })?;
-        let mut builders = Vec::with_capacity(frag_count as usize);
-        for (i, chunk) in bytes.chunks(size).enumerate() {
-            let mut builder = publication
-                .clone()
-                .payload(chunk)
-                .frag_info(FragInfo::new(frag_count, i as u32));
-            match i {
-                0 => {
-                    // fragment 0 carries timestamp and attachment of original message
-                    if let Some(timestamp) = publisher.publication_timestamp() {
-                        builder = builder.timestamp(timestamp);
-                    }
-                }
-                _ => {
-                    // clear timestamp and attachment for fragments that aren't frag 0
-                    // NOTE: timestamp is cleared here to avoid duplicate HLC clock values
-                    builder = builder.timestamp(None).attachment(None::<ZBytes>);
-                }
-            }
-            builders.push(builder);
+        // Share the backing buffers and keep the fragment templates payload-free.
+        let payload = ZBuf::from(publication.payload_ref().clone());
+        publication = publication.payload(ZBytes::new());
+        if let Some(timestamp) = publisher.publication_timestamp() {
+            publication = publication.timestamp(timestamp);
         }
-        Ok(builders)
+        // Only fragment zero carries the original timestamp and attachment.
+        // Keeping separate templates also avoids cloning the attachment for each fragment.
+        let trailing = publication
+            .clone()
+            .timestamp(None)
+            .attachment(None::<ZBytes>);
+        let (first, trailing) = (&publication, &trailing);
+        let builders = || {
+            fragment_payloads(&payload, size)
+                .enumerate()
+                .map(move |(index, payload)| {
+                    let template = if index == 0 { first } else { trailing };
+                    template
+                        .clone()
+                        .payload(payload)
+                        .frag_info(FragInfo::new(frag_count, index as u32))
+                })
+        };
+        if let Some(cache) = &publisher.cache {
+            // Cache the complete batch before sending the first fragment.
+            let mut samples = Vec::with_capacity(frag_count as usize);
+            samples.extend(builders().map(|builder| Sample::from(&builder)));
+            cache.cache_fragments(samples);
+        }
+        Self::send_fragments(builders());
+        Ok(())
     }
 
     fn send_fragments(builders: impl IntoIterator<Item = impl Wait<To = ZResult<()>>>) {
@@ -943,14 +984,9 @@ impl Wait for AdvancedPublisherPutBuilder<'_> {
             builder = builder.source_info(info);
         }
         if let Some(size) = publisher.fragmentation {
-            if builder.payload_ref().len() > size {
-                let builders = Self::prepare_fragments(publisher, &builder, size)?;
-                if let Some(cache) = publisher.cache.as_ref() {
-                    // Cache the complete batch before sending even the first fragment.
-                    cache.cache_fragments(builders.iter().map(Sample::from).collect());
-                }
-                Self::send_fragments(builders);
-                return Ok(());
+            let payload_len = builder.payload_ref().len();
+            if payload_len > size {
+                return Self::publish_fragments(publisher, builder, payload_len, size);
             }
         }
         if let Some(timestamp) = publisher.publication_timestamp() {
@@ -1011,9 +1047,15 @@ impl IntoFuture for AdvancedPublisherDeleteBuilder<'_> {
 mod tests {
     use std::{cell::RefCell, time::Duration};
 
-    use zenoh::{sample::SampleKind, time::Timestamp, Config, Resolvable, Result as ZResult, Wait};
+    use zenoh::{
+        bytes::ZBytes,
+        query::{ConsolidationMode, ReplyKeyExpr},
+        sample::{Sample, SampleKind},
+        time::Timestamp,
+        Config, Resolvable, Result as ZResult, Wait,
+    };
 
-    use crate::{AdvancedPublisherBuilderExt, MissDetectionConfig};
+    use crate::{AdvancedPublisherBuilderExt, CacheConfig, MissDetectionConfig};
 
     #[test]
     fn deferred_and_cloned_publications_get_identity_when_resolved() {
@@ -1137,6 +1179,77 @@ mod tests {
                 session.close().wait().unwrap();
             }
         }
+    }
+
+    #[test]
+    fn fragmented_publication_reuses_payload_buffers() {
+        let mut config = Config::default();
+        config.scouting.multicast.set_enabled(Some(false)).unwrap();
+        config.listen.endpoints.set(vec![]).unwrap();
+        let session = zenoh::open(config).wait().unwrap();
+        let key = "test/advanced_publisher/fragment_buffers";
+        let subscriber = session.declare_subscriber(key).wait().unwrap();
+        let mut writer = ZBytes::writer();
+        writer.append("ab".into());
+        writer.append("cdefg".into());
+        let payload = writer.finish();
+        let mut slices = payload.slices();
+        let first = slices.next().unwrap();
+        let second = slices.next().unwrap();
+        let expected = [&[first, &second[..2]][..], &[&second[2..]][..]];
+        let check_fragment = |index: usize, sample: &Sample| {
+            let info = sample.frag_info().unwrap();
+            assert_eq!(info.frag_num(), index as u32);
+            assert_eq!(info.frag_count(), expected.len() as u32);
+            let mut actual_slices = sample.payload().slices();
+            for &expected_slice in expected[index] {
+                let actual = actual_slices.next().unwrap();
+                assert_eq!(actual, expected_slice);
+                assert_eq!(actual.as_ptr(), expected_slice.as_ptr());
+            }
+            assert!(actual_slices.next().is_none());
+        };
+
+        for cached in [false, true] {
+            let builder = session
+                .declare_publisher(key)
+                .sample_miss_detection(MissDetectionConfig::default())
+                .fragmentation(4);
+            let publisher = if cached {
+                builder.cache(CacheConfig::default())
+            } else {
+                builder
+            }
+            .wait()
+            .unwrap();
+            publisher.put(payload.clone()).wait().unwrap();
+
+            for index in 0..expected.len() {
+                let sample = subscriber
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+                    .unwrap();
+                check_fragment(index, &sample);
+            }
+            assert!(subscriber.try_recv().unwrap().is_none());
+
+            if cached {
+                let mut replies = session
+                    .get(format!("{key}/@adv/**?_sn=0"))
+                    .consolidation(ConsolidationMode::None)
+                    .accept_replies(ReplyKeyExpr::Any)
+                    .timeout(Duration::from_secs(5))
+                    .wait()
+                    .unwrap()
+                    .into_iter();
+                for index in 0..expected.len() {
+                    let sample = replies.next().unwrap().into_result().unwrap();
+                    check_fragment(index, &sample);
+                }
+                assert!(replies.next().is_none());
+            }
+        }
+        session.close().wait().unwrap();
     }
 
     struct FailingFragment<'a> {
