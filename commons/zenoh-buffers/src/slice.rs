@@ -11,13 +11,7 @@
 // Contributors:
 //   ZettaScale Zenoh Team, <zenoh@zettascale.tech>
 //
-use core::{
-    marker::PhantomData,
-    mem,
-    num::NonZeroUsize,
-    option,
-    slice::{self},
-};
+use core::{mem, num::NonZeroUsize, option};
 
 use crate::{
     buffer::{Buffer, SplitBuffer},
@@ -54,11 +48,86 @@ impl<'b> SplitBuffer for &'b [u8] {
 }
 
 // Writer
-impl HasWriter for &mut [u8] {
-    type Writer = Self;
+#[derive(Debug)]
+pub struct SliceWriter<'a> {
+    slice: &'a mut [u8],
+    pos: usize,
+}
+
+impl<'a> HasWriter for &'a mut [u8] {
+    type Writer = SliceWriter<'a>;
 
     fn writer(self) -> Self::Writer {
-        self
+        SliceWriter {
+            slice: self,
+            pos: 0,
+        }
+    }
+}
+
+impl Writer for SliceWriter<'_> {
+    #[inline(always)]
+    fn write(&mut self, bytes: &[u8]) -> Result<NonZeroUsize, DidntWrite> {
+        let Some(len) = NonZeroUsize::new(bytes.len().min(self.remaining())) else {
+            return Err(DidntWrite);
+        };
+        let end = self.pos + len.get();
+        self.slice[self.pos..end].copy_from_slice(&bytes[..len.get()]);
+        self.pos = end;
+        Ok(len)
+    }
+
+    #[inline(always)]
+    fn write_exact(&mut self, bytes: &[u8]) -> Result<(), DidntWrite> {
+        let len = bytes.len();
+        if self.remaining() < len {
+            return Err(DidntWrite);
+        }
+        let end = self.pos + len;
+        self.slice[self.pos..end].copy_from_slice(bytes);
+        self.pos = end;
+        Ok(())
+    }
+
+    fn remaining(&self) -> usize {
+        self.slice.len() - self.pos
+    }
+
+    /// # Safety
+    ///
+    /// The `write` closure must return the number of bytes actually written to the slice,
+    /// which must be less than or equal to `len`.
+    unsafe fn with_slot<F>(&mut self, len: usize, write: F) -> Result<NonZeroUsize, DidntWrite>
+    where
+        F: FnOnce(&mut [u8]) -> usize,
+    {
+        if len > self.remaining() {
+            return Err(DidntWrite);
+        }
+        let written = write(&mut self.slice[self.pos..self.pos + len]);
+        assert!(
+            written <= len,
+            "with_slot callback returned {written}, exceeding slot length {len}"
+        );
+        self.pos += written;
+        NonZeroUsize::new(written).ok_or(DidntWrite)
+    }
+}
+
+impl BacktrackableWriter for SliceWriter<'_> {
+    type Mark = usize;
+
+    fn mark(&mut self) -> Self::Mark {
+        self.pos
+    }
+
+    fn rewind(&mut self, mark: Self::Mark) -> bool {
+        if mark <= self.pos {
+            self.pos = mark;
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -100,36 +169,12 @@ impl Writer for &mut [u8] {
             return Err(DidntWrite);
         }
         let written = write(&mut self[..len]);
-        // SAFETY: `written` <= `len` is guaranteed by the safety contract of this function.
-        *self = unsafe { mem::take(self).get_unchecked_mut(written..) };
+        assert!(
+            written <= len,
+            "with_slot callback returned {written}, exceeding slot length {len}"
+        );
+        *self = &mut mem::take(self)[written..];
         NonZeroUsize::new(written).ok_or(DidntWrite)
-    }
-}
-
-#[derive(Debug)]
-pub struct SliceMark<'s> {
-    ptr: *const u8,
-    len: usize,
-    // Enforce lifetime for the pointer
-    _phantom: PhantomData<&'s u8>,
-}
-
-impl<'s> BacktrackableWriter for &'s mut [u8] {
-    type Mark = SliceMark<'s>;
-
-    fn mark(&mut self) -> Self::Mark {
-        SliceMark {
-            ptr: self.as_ptr(),
-            len: self.len(),
-            _phantom: PhantomData,
-        }
-    }
-
-    fn rewind(&mut self, mark: Self::Mark) -> bool {
-        // SAFETY: SliceMark's lifetime is bound to the slice's lifetime, and the pointer and length
-        // are guaranteed to be valid as they were obtained from a valid slice in `mark()`.
-        *self = unsafe { slice::from_raw_parts_mut(mark.ptr as *mut u8, mark.len) };
-        true
     }
 }
 
@@ -184,12 +229,9 @@ impl Reader for &[u8] {
         if self.len() < len {
             return Err(DidntRead);
         }
-        // SAFETY: the buffer is initialized by the `read_exact()` function. Should the `read_exact()`
-        // function fail, the `read_zslice()` will fail as well and return None. It is hence guaranteed
-        // that any `ZSlice` returned by `read_zslice()` points to a fully initialized buffer.
-        let mut buffer = crate::vec::uninit(len);
-        self.read_exact(&mut buffer)?;
-        Ok(buffer.into())
+        let (to_read, remain) = self.split_at(len);
+        *self = remain;
+        Ok(to_read.to_vec().into())
     }
 
     #[inline(always)]
@@ -222,12 +264,10 @@ impl SiphonableReader for &[u8] {
     where
         W: Writer,
     {
-        let res = writer.write(self).map_err(|_| DidntSiphon);
-        if let Ok(len) = res {
-            // SAFETY: len is returned from the writer, therefore it means
-            //         len amount of bytes have been written to the slice.
-            *self = crate::unsafe_slice!(self, len.get()..);
-        }
-        res
+        let len = writer.write(self).map_err(|_| DidntSiphon)?;
+        *self = self
+            .get(len.get()..)
+            .expect("Writer::write returned length exceeding input slice");
+        Ok(len)
     }
 }

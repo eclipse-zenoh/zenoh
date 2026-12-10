@@ -271,3 +271,241 @@ fn buffer_siphon() {
     let mut bbuf1 = BBuf::with_capacity(capacity2);
     run_siphon!(zbuf1, capacity, bbuf1, capacity2);
 }
+
+#[test]
+fn bbuf_rewind_rejects_out_of_bounds_mark() {
+    let mut bbuf = BBuf::with_capacity(8);
+    bbuf.write_exact(&[1, 2, 3]).unwrap();
+
+    assert!(!bbuf.rewind(8));
+    assert!(!bbuf.rewind(usize::MAX));
+    assert_eq!(bbuf.as_slice(), &[1, 2, 3]);
+
+    assert!(bbuf.rewind(2));
+    assert_eq!(bbuf.as_slice(), &[1, 2]);
+}
+
+#[test]
+fn slice_writer_mark_and_rewind_bounds() {
+    let mut buf = [0u8; 8];
+    let mut writer = buf.as_mut_slice().writer();
+
+    writer.write_exact(&[1, 2, 3]).unwrap();
+    let mark = writer.mark();
+    writer.write_exact(&[4, 5]).unwrap();
+
+    assert!(!writer.rewind(6));
+    assert!(!writer.rewind(usize::MAX));
+    assert!(writer.rewind(mark));
+
+    writer.write_exact(&[9, 8]).unwrap();
+    assert_eq!(buf, [1, 2, 3, 9, 8, 0, 0, 0]);
+}
+
+#[test]
+fn zbuf_writer_mark_rewind_across_slices_and_invalid_marks() {
+    use zenoh_buffers::buffer::SplitBuffer;
+
+    // Rewind across a shared ZSlice back into an earlier writable tail slice.
+    let shared = ZSlice::from(vec![10, 11, 12]);
+    let mut zbuf = ZBuf::empty();
+    let mut writer = zbuf.writer();
+    writer.write_exact(&[1, 2]).unwrap();
+    let mark = writer.mark();
+    writer.write_exact(&[3, 4]).unwrap();
+    writer.write_zslice(&shared).unwrap();
+    writer.write_exact(&[5, 6]).unwrap();
+
+    assert!(writer.rewind(mark));
+    writer.write_exact(&[7, 8]).unwrap();
+    assert_eq!(zbuf.contiguous().as_ref(), &[1, 2, 7, 8]);
+
+    // Shared ZSlice becoming uniquely owned before mark/rewind must preserve its bytes.
+    let mut zbuf = ZBuf::empty();
+    let mut writer = zbuf.writer();
+    {
+        let tmp = ZSlice::from(vec![1, 2, 3]);
+        writer.write_zslice(&tmp).unwrap();
+    }
+    let mark = writer.mark();
+    writer.write_u8(4).unwrap();
+    assert!(writer.rewind(mark));
+    assert_eq!(zbuf.contiguous().as_ref(), &[1, 2, 3]);
+
+    // Foreign mark with byte < slice.start must be rejected instead of creating start > end.
+    let mut other = ZBuf::from(vec![0u8; 1]);
+    let mut other_writer = other.writer();
+    let foreign_low_byte_mark = other_writer.mark();
+
+    let mut larger = ZBuf::empty();
+    larger.push_zslice(vec![0u8; 1].into());
+    larger.push_zslice(vec![0u8; 1].into());
+    let mut larger_writer = larger.writer();
+    let foreign_high_slice_mark = larger_writer.mark();
+
+    let subslice = ZSlice::from(vec![0, 1, 2, 3]).subslice(2..4).unwrap();
+    let mut zbuf = ZBuf::from(subslice);
+    let mut writer = zbuf.writer();
+    assert!(!writer.rewind(foreign_low_byte_mark));
+    assert!(!writer.rewind(foreign_high_slice_mark));
+    assert_eq!(zbuf.contiguous().as_ref(), &[2, 3]);
+
+    // Multi-slice read_zslice reads all bytes without uninitialized memory.
+    let mut multi = ZBuf::empty();
+    multi.push_zslice(vec![1, 2].into());
+    multi.push_zslice(vec![3, 4, 5].into());
+    let mut reader = multi.reader();
+    let combined = reader.read_zslice(4).unwrap();
+    assert_eq!(combined.as_slice(), &[1, 2, 3, 4]);
+    assert_eq!(reader.read_u8().unwrap(), 5);
+}
+
+#[test]
+fn zbuf_reader_rewind_rejects_invalid_mark() {
+    use zenoh_buffers::reader::BacktrackableReader;
+
+    let mut big = ZBuf::empty();
+    big.push_zslice(vec![1, 2, 3, 4, 5, 6].into());
+    big.push_zslice(vec![7, 8, 9, 10].into());
+    let mut big_reader = big.reader();
+    let mut tmp = [0u8; 5];
+    big_reader.read_exact(&mut tmp).unwrap();
+    let oob_byte_mark = big_reader.mark(); // slice 0, byte 5
+    big_reader.read_exact(&mut tmp).unwrap();
+    let oob_slice_mark = big_reader.mark(); // slice 2, byte 0
+
+    let small = ZBuf::from(vec![42u8, 43]);
+    let mut small_reader = small.reader();
+    assert!(!small_reader.rewind(oob_byte_mark));
+    assert!(!small_reader.rewind(oob_slice_mark));
+    assert_eq!(small_reader.remaining(), 2);
+    assert_eq!(small_reader.read_u8().unwrap(), 42);
+}
+
+#[test]
+fn split_buffer_contiguous_handles_dishonest_exact_size_iterator() {
+    use zenoh_buffers::buffer::{Buffer, SplitBuffer};
+
+    struct LyingIter<'a>(std::marker::PhantomData<&'a [u8]>);
+    impl<'a> Iterator for LyingIter<'a> {
+        type Item = &'a [u8];
+        fn next(&mut self) -> Option<Self::Item> {
+            None
+        }
+        fn size_hint(&self) -> (usize, Option<usize>) {
+            (1, Some(1))
+        }
+    }
+    impl ExactSizeIterator for LyingIter<'_> {}
+
+    struct LyingBuf;
+    impl Buffer for LyingBuf {
+        fn len(&self) -> usize {
+            0
+        }
+    }
+    impl SplitBuffer for LyingBuf {
+        type Slices<'a> = LyingIter<'a>;
+        fn slices(&self) -> Self::Slices<'_> {
+            LyingIter(std::marker::PhantomData)
+        }
+    }
+
+    assert_eq!(LyingBuf.contiguous().as_ref(), b"");
+}
+
+#[test]
+#[should_panic]
+fn zslice_as_slice_panics_on_shrinking_buffer() {
+    use std::{
+        any::Any,
+        sync::atomic::{AtomicBool, Ordering},
+    };
+
+    use zenoh_buffers::ZSliceBuffer;
+
+    #[derive(Debug)]
+    struct ShrinkingBuf(AtomicBool);
+
+    impl ZSliceBuffer for ShrinkingBuf {
+        fn as_slice(&self) -> &[u8] {
+            if self.0.swap(true, Ordering::SeqCst) {
+                &[]
+            } else {
+                &[1, 2, 3, 4]
+            }
+        }
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+        fn as_any_mut(&mut self) -> &mut dyn Any {
+            self
+        }
+    }
+
+    let zslice = ZSlice::from(ShrinkingBuf(AtomicBool::new(false)));
+    let _ = zslice.as_slice();
+}
+
+struct OversizedWriter;
+
+impl Writer for OversizedWriter {
+    fn write(
+        &mut self,
+        _bytes: &[u8],
+    ) -> Result<std::num::NonZeroUsize, zenoh_buffers::writer::DidntWrite> {
+        Ok(std::num::NonZeroUsize::new(100).unwrap())
+    }
+    fn write_exact(&mut self, _bytes: &[u8]) -> Result<(), zenoh_buffers::writer::DidntWrite> {
+        Ok(())
+    }
+    fn remaining(&self) -> usize {
+        usize::MAX
+    }
+    unsafe fn with_slot<F>(
+        &mut self,
+        _len: usize,
+        _write: F,
+    ) -> Result<std::num::NonZeroUsize, zenoh_buffers::writer::DidntWrite>
+    where
+        F: FnOnce(&mut [u8]) -> usize,
+    {
+        Err(zenoh_buffers::writer::DidntWrite)
+    }
+}
+
+#[test]
+#[should_panic]
+fn slice_siphon_panics_on_oversized_writer_return() {
+    let mut reader: &[u8] = &[1, 2, 3, 4];
+    let _ = reader.siphon(&mut OversizedWriter);
+}
+
+#[test]
+#[should_panic]
+fn zbuf_siphon_panics_on_oversized_writer_return() {
+    let zbuf = ZBuf::from(vec![1, 2, 3, 4]);
+    let mut reader = zbuf.reader();
+    let _ = reader.siphon(&mut OversizedWriter);
+}
+
+#[test]
+fn vec_uninit_and_with_slot_initialize_memory() {
+    let v = zenoh_buffers::vec::uninit(16);
+    assert_eq!(v, vec![0u8; 16]);
+
+    let mut out = Vec::new();
+    // SAFETY: callback returns written length (2) <= requested slot length (4).
+    let written = unsafe {
+        out.with_slot(4, |slot| {
+            // Reading the slot slice must be sound (initialized bytes).
+            assert_eq!(slot, &[0, 0, 0, 0]);
+            slot[0] = 0xAA;
+            slot[1] = 0xBB;
+            2
+        })
+    }
+    .unwrap();
+    assert_eq!(written.get(), 2);
+    assert_eq!(out, vec![0xAA, 0xBB]);
+}

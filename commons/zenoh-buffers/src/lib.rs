@@ -29,6 +29,7 @@ mod zbuf;
 mod zslice;
 
 pub use bbuf::*;
+pub use slice::SliceWriter;
 pub use zbuf::*;
 pub use zslice::*;
 
@@ -105,17 +106,18 @@ pub mod buffer {
         /// is not contiguous.
         fn contiguous(&self) -> Cow<'_, [u8]> {
             let mut slices = self.slices();
-            match slices.len() {
-                0 => Cow::Borrowed(b""),
-                1 => {
-                    // SAFETY: unwrap here is safe because we have explicitly checked
-                    // the iterator has 1 element.
-                    Cow::Borrowed(unsafe { slices.next().unwrap_unchecked() })
+            match (slices.next(), slices.next()) {
+                (None, _) => Cow::Borrowed(b""),
+                (Some(slice), None) => Cow::Borrowed(slice),
+                (Some(first), Some(second)) => {
+                    let mut acc = Vec::with_capacity(self.len());
+                    acc.extend_from_slice(first);
+                    acc.extend_from_slice(second);
+                    for slice in slices {
+                        acc.extend_from_slice(slice);
+                    }
+                    Cow::Owned(acc)
                 }
-                _ => Cow::Owned(slices.fold(Vec::with_capacity(self.len()), |mut acc, it| {
-                    acc.extend_from_slice(it);
-                    acc
-                })),
             }
         }
     }

@@ -12,7 +12,7 @@
 //   ZettaScale Zenoh Team, <zenoh@zettascale.tech>
 //
 use alloc::{sync::Arc, vec::Vec};
-use core::{cmp, iter, num::NonZeroUsize, ptr::NonNull};
+use core::{cmp, iter, num::NonZeroUsize};
 #[cfg(feature = "std")]
 use std::io;
 
@@ -25,7 +25,7 @@ use crate::{
         SiphonableReader,
     },
     writer::{BacktrackableWriter, DidntWrite, HasWriter, Writer},
-    ZSlice, ZSliceBuffer, ZSliceWriter,
+    ZSlice, ZSliceBuffer,
 };
 
 #[derive(Debug, Clone, Default, Eq)]
@@ -66,23 +66,17 @@ impl ZBuf {
     }
 
     pub fn to_zslice(&self) -> ZSlice {
-        let mut slices = self.zslices();
-        match self.slices.len() {
-            0 => ZSlice::empty(),
-            // SAFETY: it's safe to use unwrap_unchecked() because we are explicitly checking the length is 1.
-            1 => unsafe { slices.next().unwrap_unchecked().clone() },
-            _ => slices
-                .fold(Vec::new(), |mut acc, it| {
-                    acc.extend(it.as_slice());
+        match self.slices.as_ref() {
+            [] => ZSlice::empty(),
+            [slice] => slice.clone(),
+            slices => slices
+                .iter()
+                .fold(Vec::with_capacity(self.len()), |mut acc, it| {
+                    acc.extend_from_slice(it.as_slice());
                     acc
                 })
                 .into(),
         }
-    }
-
-    #[inline]
-    fn opt_zslice_writer(&mut self) -> Option<ZSliceWriter<'_>> {
-        self.slices.last_mut().and_then(|s| s.writer())
     }
 }
 
@@ -129,26 +123,21 @@ impl PartialEq for ZBuf {
                 (None, _) | (_, None) => return false,
                 (Some(l), Some(r)) => {
                     let cmp_len = l.len().min(r.len());
-                    // SAFETY: cmp_len is the minimum length between l and r slices.
-                    let lhs = crate::unsafe_slice!(l, ..cmp_len);
-                    let rhs = crate::unsafe_slice!(r, ..cmp_len);
+                    let (lhs, l_rest) = l.split_at(cmp_len);
+                    let (rhs, r_rest) = r.split_at(cmp_len);
                     if lhs != rhs {
                         return false;
                     }
-                    if cmp_len == l.len() {
-                        current_self = self_slices.next();
+                    current_self = if l_rest.is_empty() {
+                        self_slices.next()
                     } else {
-                        // SAFETY: cmp_len is the minimum length between l and r slices.
-                        let lhs = crate::unsafe_slice!(l, cmp_len..);
-                        current_self = Some(lhs);
-                    }
-                    if cmp_len == r.len() {
-                        current_other = other_slices.next();
+                        Some(l_rest)
+                    };
+                    current_other = if r_rest.is_empty() {
+                        other_slices.next()
                     } else {
-                        // SAFETY: cmp_len is the minimum length between l and r slices.
-                        let rhs = crate::unsafe_slice!(r, cmp_len..);
-                        current_other = Some(rhs);
-                    }
+                        Some(r_rest)
+                    };
                 }
             }
         }
@@ -223,18 +212,13 @@ impl Reader for ZBufReader<'_> {
         let mut read = 0;
         while let Some(slice) = self.inner.slices.get(self.cursor.slice) {
             // Subslice from the current read slice
-            // SAFETY: validity of self.cursor.byte is ensured by the read logic.
-            let from = crate::unsafe_slice!(slice.as_slice(), self.cursor.byte..);
+            let from = &slice.as_slice()[self.cursor.byte..];
             // Take the minimum length among read and write slices
             let len = from.len().min(into.len());
-            // Copy the slice content
-            // SAFETY: len is the minimum length between from and into slices.
-            let lhs = crate::unsafe_slice_mut!(into, ..len);
-            let rhs = crate::unsafe_slice!(from, ..len);
-            lhs.copy_from_slice(rhs);
-            // Advance the write slice
-            // SAFETY: len is the minimum length between from and into slices.
-            into = crate::unsafe_slice_mut!(into, len..);
+            // Copy the slice content and advance the write slice
+            let (lhs, rest) = into.split_at_mut(len);
+            lhs.copy_from_slice(&from[..len]);
+            into = rest;
             // Update the counter
             read += len;
             // Move the byte cursor
@@ -262,9 +246,10 @@ impl Reader for ZBufReader<'_> {
     }
 
     fn remaining(&self) -> usize {
-        // SAFETY: self.cursor.slice validity is ensured by the reader
-        let s = crate::unsafe_slice!(self.inner.slices.as_ref(), self.cursor.slice..);
-        s.iter().fold(0, |acc, it| acc + it.len()) - self.cursor.byte
+        self.inner.slices.as_ref()[self.cursor.slice..]
+            .iter()
+            .fold(0, |acc, it| acc + it.len())
+            - self.cursor.byte
     }
 
     fn read_zslices<F: FnMut(ZSlice)>(&mut self, len: usize, mut f: F) -> Result<(), DidntRead> {
@@ -290,8 +275,20 @@ impl Reader for ZBufReader<'_> {
         let slice = self.inner.slices.get(self.cursor.slice).ok_or(DidntRead)?;
         match (slice.len() - self.cursor.byte).cmp(&len) {
             cmp::Ordering::Less => {
-                let mut buffer = crate::vec::uninit(len);
-                Reader::read_exact(self, &mut buffer)?;
+                let mut buffer = Vec::with_capacity(len);
+                let mut remaining = len;
+                while remaining > 0 {
+                    let slice = self.inner.slices.get(self.cursor.slice).ok_or(DidntRead)?;
+                    let from = &slice.as_slice()[self.cursor.byte..];
+                    let to_copy = from.len().min(remaining);
+                    buffer.extend_from_slice(&from[..to_copy]);
+                    remaining -= to_copy;
+                    self.cursor.byte += to_copy;
+                    if self.cursor.byte == slice.len() {
+                        self.cursor.slice += 1;
+                        self.cursor.byte = 0;
+                    }
+                }
                 Ok(buffer.into())
             }
             cmp::Ordering::Equal => {
@@ -333,8 +330,20 @@ impl BacktrackableReader for ZBufReader<'_> {
     }
 
     fn rewind(&mut self, mark: Self::Mark) -> bool {
-        self.cursor = mark;
-        true
+        let valid = if mark.slice == self.inner.slices.len() {
+            mark.byte == 0
+        } else {
+            self.inner
+                .slices
+                .get(mark.slice)
+                .is_some_and(|s| mark.byte <= s.len())
+        };
+        if valid {
+            self.cursor = mark;
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -346,11 +355,16 @@ impl SiphonableReader for ZBufReader<'_> {
         let mut read = 0;
         while let Some(slice) = self.inner.slices.get(self.cursor.slice) {
             // Subslice from the current read slice
-            // SAFETY: self.cursor.byte is ensured by the reader.
-            let from = crate::unsafe_slice!(slice.as_slice(), self.cursor.byte..);
+            let from = &slice.as_slice()[self.cursor.byte..];
             // Copy the slice content
             match writer.write(from) {
                 Ok(len) => {
+                    assert!(
+                        len.get() <= from.len(),
+                        "Writer::write returned length {} exceeding slice length {}",
+                        len.get(),
+                        from.len()
+                    );
                     // Update the counter
                     read += len.get();
                     // Move the byte cursor
@@ -466,12 +480,9 @@ impl Iterator for ZBufSliceIterator<'_, '_> {
             return None;
         }
 
-        // SAFETY: self.reader.cursor.slice is ensured by the reader.
-        let slice =
-            crate::unsafe_slice!(self.reader.inner.slices.as_ref(), self.reader.cursor.slice);
+        let slice = &self.reader.inner.slices.as_ref()[self.reader.cursor.slice];
         let start = self.reader.cursor.byte;
-        // SAFETY: self.reader.cursor.byte is ensured by the reader.
-        let current = crate::unsafe_slice!(slice, start..);
+        let current = &slice.as_slice()[start..];
         let len = current.len();
         match self.remaining.cmp(&len) {
             cmp::Ordering::Less => {
@@ -508,20 +519,32 @@ impl Iterator for ZBufSliceIterator<'_, '_> {
 // Writer
 #[derive(Debug)]
 pub struct ZBufWriter<'a> {
-    inner: NonNull<ZBuf>,
-    zslice_writer: Option<ZSliceWriter<'a>>,
+    inner: &'a mut ZBuf,
 }
 
-impl<'a> ZBufWriter<'a> {
+impl ZBufWriter<'_> {
     #[inline]
-    fn zslice_writer(&mut self) -> &mut ZSliceWriter<'a> {
-        if self.zslice_writer.is_none() {
-            // SAFETY: `self.inner` is valid as guaranteed by `self.writer` borrow.
-            let zbuf = unsafe { self.inner.as_mut() };
-            zbuf.slices.push(ZSlice::empty());
-            self.zslice_writer = zbuf.slices.last_mut().unwrap().writer();
+    fn with_tail_vec<R>(&mut self, f: impl FnOnce(&mut Vec<u8>) -> R) -> R {
+        if let Some((vec, end)) = self
+            .inner
+            .slices
+            .last_mut()
+            .and_then(ZSlice::writable_parts)
+        {
+            let res = f(vec);
+            *end = vec.len();
+            return res;
         }
-        self.zslice_writer.as_mut().unwrap()
+        self.inner.slices.push(ZSlice::empty());
+        let (vec, end) = self
+            .inner
+            .slices
+            .last_mut()
+            .and_then(ZSlice::writable_parts)
+            .expect("freshly pushed empty ZSlice is writable");
+        let res = f(vec);
+        *end = vec.len();
+        res
     }
 }
 
@@ -529,31 +552,35 @@ impl<'a> HasWriter for &'a mut ZBuf {
     type Writer = ZBufWriter<'a>;
 
     fn writer(self) -> Self::Writer {
-        ZBufWriter {
-            inner: NonNull::new(self).unwrap(),
-            zslice_writer: self.opt_zslice_writer(),
-        }
+        ZBufWriter { inner: self }
     }
 }
 
 impl Writer for ZBufWriter<'_> {
     fn write(&mut self, bytes: &[u8]) -> Result<NonZeroUsize, DidntWrite> {
-        self.zslice_writer().write(bytes)
+        if bytes.is_empty() {
+            return Err(DidntWrite);
+        }
+        self.with_tail_vec(|vec| vec.write(bytes))
     }
 
     fn write_exact(&mut self, bytes: &[u8]) -> Result<(), DidntWrite> {
-        self.zslice_writer().write_exact(bytes)
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        self.with_tail_vec(|vec| vec.write_exact(bytes))
     }
 
     fn remaining(&self) -> usize {
         usize::MAX
     }
 
+    fn write_u8(&mut self, byte: u8) -> Result<(), DidntWrite> {
+        self.with_tail_vec(|vec| vec.write_u8(byte))
+    }
+
     fn write_zslice(&mut self, slice: &ZSlice) -> Result<(), DidntWrite> {
-        self.zslice_writer = None;
-        // SAFETY: `self.inner` is valid as guaranteed by `self.writer` borrow,
-        // and `self.writer` has been overwritten.
-        unsafe { self.inner.as_mut() }.push_zslice(slice.clone());
+        self.inner.push_zslice(slice.clone());
         Ok(())
     }
 
@@ -565,9 +592,17 @@ impl Writer for ZBufWriter<'_> {
     where
         F: FnOnce(&mut [u8]) -> usize,
     {
+        if len == 0 {
+            let written = write(&mut []);
+            assert!(
+                written == 0,
+                "with_slot callback returned {written}, exceeding slot length 0"
+            );
+            return Err(DidntWrite);
+        }
         // SAFETY: Same precondition as this function. Call to `with_slot` is safe because
         // the requirements are passed through.
-        unsafe { self.zslice_writer().with_slot(len, write) }
+        self.with_tail_vec(|vec| unsafe { vec.with_slot(len, write) })
     }
 }
 
@@ -575,25 +610,36 @@ impl BacktrackableWriter for ZBufWriter<'_> {
     type Mark = ZBufPos;
 
     fn mark(&mut self) -> Self::Mark {
-        let byte = self.zslice_writer.as_mut().map(|w| w.mark());
-        // SAFETY: `self.inner` is valid as guaranteed by `self.writer` borrow.
-        let zbuf = unsafe { self.inner.as_mut() };
         ZBufPos {
-            slice: zbuf.slices.len(),
-            byte: byte
-                .or_else(|| Some(zbuf.opt_zslice_writer()?.mark()))
-                .unwrap_or(0),
+            slice: self.inner.slices.len(),
+            byte: self.inner.slices.last().map_or(0, ZSlice::end),
         }
     }
 
     fn rewind(&mut self, mark: Self::Mark) -> bool {
-        // SAFETY: `self.inner` is valid as guaranteed by `self.writer` borrow,
-        // and `self.writer` is reassigned after modification.
-        let zbuf = unsafe { self.inner.as_mut() };
-        zbuf.slices.truncate(mark.slice);
-        self.zslice_writer = zbuf.opt_zslice_writer();
-        if let Some(writer) = &mut self.zslice_writer {
-            writer.rewind(mark.byte);
+        if mark.slice > self.inner.slices.len() {
+            return false;
+        }
+        if mark.slice == 0 {
+            if mark.byte != 0 {
+                return false;
+            }
+            self.inner.slices.truncate(0);
+            return true;
+        }
+
+        let target = &mut self.inner.slices.as_mut()[mark.slice - 1];
+        if target.is_writable() {
+            if mark.byte < target.start() || mark.byte > target.end() {
+                return false;
+            }
+        } else if mark.byte != target.end() {
+            return false;
+        }
+
+        self.inner.slices.truncate(mark.slice);
+        if let Some(last) = self.inner.slices.last_mut() {
+            last.truncate_writable(mark.byte);
         }
         true
     }
