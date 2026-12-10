@@ -26,32 +26,18 @@ use tokio::{
     sync::{futures::Notified, Notify},
 };
 use tokio_util::sync::CancellationToken;
-use zenoh_buffers::{
-    reader::{DidntRead, HasReader},
-    writer::HasWriter,
-};
-use zenoh_codec::{RCodec, WCodec, Zenoh080};
 use zenoh_config::{
     get_global_connect_timeout, get_global_listener_timeout, unwrap_or_default,
     ConnectionRetryPeriod, ModeDependent,
 };
 use zenoh_link::{Locator, LocatorInspector};
-use zenoh_protocol::{
-    core::{
-        whatami::WhatAmIMatcher, EndPoint, EndPoints, LocatorsStrategy, Metadata, PriorityRange,
-        WhatAmI, ZenohIdProto,
-    },
-    scouting::{HelloProto, Scout, ScoutingBody, ScoutingMessage},
+use zenoh_protocol::core::{
+    EndPoint, EndPoints, LocatorsStrategy, Metadata, PriorityRange, WhatAmI, ZenohIdProto,
 };
 use zenoh_result::{bail, zerror, ZResult};
 
 use super::{Runtime, RuntimeSession};
-use crate::net::{common::AutoConnect, protocol::linkstate::LinkInfo};
-
-const RCV_BUF_SIZE: usize = u16::MAX as usize;
-const SCOUT_INITIAL_PERIOD: Duration = Duration::from_millis(1_000);
-const SCOUT_MAX_PERIOD: Duration = Duration::from_millis(8_000);
-const SCOUT_PERIOD_INCREASE_FACTOR: u32 = 2;
+use crate::net::{common::AutoConnect, protocol::linkstate::LinkInfo, runtime::scouting::Scouting};
 
 // TODO(fuzzypixelz): collapse per-interface scout sockets into one wildcard socket
 // per address family. Select egress with `set_multicast_if_*` before send;
@@ -71,8 +57,27 @@ pub(crate) struct ScoutSocket {
 
 impl ScoutSocket {
     /// Sends a multicast datagram through this socket's egress interface.
-    async fn send_multicast(&self, buffer: &[u8], dst: SocketAddr) -> std::io::Result<usize> {
+    pub(crate) async fn send_multicast(
+        &self,
+        buffer: &[u8],
+        dst: SocketAddr,
+    ) -> std::io::Result<usize> {
         self.socket.send_to(buffer, dst).await
+    }
+
+    pub(crate) async fn recv_from(
+        &self,
+        buffer: &mut [u8],
+    ) -> std::io::Result<(usize, SocketAddr)> {
+        self.socket.recv_from(buffer).await
+    }
+
+    pub(crate) fn iface(&self) -> &IpAddr {
+        &self.iface
+    }
+
+    pub(crate) fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.socket.local_addr()
     }
 }
 
@@ -202,33 +207,21 @@ impl Runtime {
 
         if scouting {
             if listen || peers.is_empty() {
-                let ifaces = Runtime::get_interfaces(&ifaces);
-                let mcast_socket = if listen {
-                    Some(Runtime::bind_mcast_port(&addr, &ifaces, multicast_ttl).await?)
-                } else {
-                    None
-                };
-                if ifaces.is_empty() {
-                    bail!("Unable to find multicast interface!")
-                } else {
-                    let sockets: Vec<ScoutSocket> = ifaces
-                        .into_iter()
-                        .filter_map(|iface| Runtime::bind_ucast_port(iface, multicast_ttl).ok())
-                        .collect();
-                    if sockets.is_empty() {
-                        bail!("Unable to bind UDP port to any multicast interface!")
-                    } else {
-                        if peers.is_empty() {
-                            self.connect_first(&sockets, autoconnect, &addr, timeout)
-                                .await?
-                        }
-                        if let Some(mcast_socket) = mcast_socket {
-                            let this = self.clone();
-                            self.spawn_abortable(async move {
-                                this.responder(&mcast_socket, &sockets).await;
-                            });
-                        }
-                    }
+                let scout = Scouting::new(
+                    listen,
+                    AutoConnect::disabled(),
+                    addr,
+                    ifaces.clone(),
+                    multicast_ttl,
+                    self.clone(),
+                )
+                .await?;
+                if peers.is_empty() {
+                    scout.connect_first(autoconnect, timeout).await?
+                }
+                if listen {
+                    scout.start().await?;
+                    *self.state.scouting.lock().await = Some(scout);
                 }
             }
             if !peers.is_empty() {
@@ -333,42 +326,19 @@ impl Runtime {
             let config = &config_guard;
             unwrap_or_default!(config.scouting().multicast().ttl())
         };
-        let ifaces = Runtime::get_interfaces(&ifaces);
-        let mcast_socket = Runtime::bind_mcast_port(&addr, &ifaces, multicast_ttl).await?;
-        if !ifaces.is_empty() {
-            let sockets: Vec<ScoutSocket> = ifaces
-                .into_iter()
-                .filter_map(|iface| Runtime::bind_ucast_port(iface, multicast_ttl).ok())
-                .collect();
-            if !sockets.is_empty() {
-                let this = self.clone();
-                match (listen, autoconnect.is_enabled()) {
-                    (true, true) => {
-                        self.spawn_abortable(async move {
-                            tokio::select! {
-                                _ = this.responder(&mcast_socket, &sockets) => {},
-                                _ = this.autoconnect_all(
-                                    &sockets,
-                                    autoconnect,
-                                    &addr
-                                ) => {},
-                            }
-                        });
-                    }
-                    (true, false) => {
-                        self.spawn_abortable(async move {
-                            this.responder(&mcast_socket, &sockets).await;
-                        });
-                    }
-                    (false, true) => {
-                        self.spawn_abortable(async move {
-                            this.autoconnect_all(&sockets, autoconnect, &addr).await
-                        });
-                    }
-                    _ => {}
-                }
-            }
-        }
+
+        let scouting = Scouting::new(
+            listen,
+            autoconnect,
+            addr,
+            ifaces,
+            multicast_ttl,
+            self.clone(),
+        )
+        .await?;
+        scouting.start().await?;
+        *self.state.scouting.lock().await = Some(scouting.clone());
+
         Ok(())
     }
 
@@ -662,7 +632,7 @@ impl Runtime {
                 self.spawn_add_listener(endpoint, retry_config).await
             }
         }
-        self.print_locators();
+        self.update_locators();
         Ok(())
     }
 
@@ -676,7 +646,7 @@ impl Runtime {
         // The retry loop gives way to the runtime's cancellation between attempts instead.
         self.spawn(async move {
             this.add_listener_retry(listener, retry_config).await;
-            this.print_locators();
+            this.update_locators();
         });
     }
 
@@ -710,14 +680,33 @@ impl Runtime {
         Ok(())
     }
 
-    fn print_locators(&self) {
-        let locators = self.manager().get_locators();
-        let locators_noloopback = self.manager().get_locators_noloopback();
-        *self.state.locators.write().unwrap() = locators;
-        *self.state.locators_noloopback.write().unwrap() = locators_noloopback.clone();
-        for locator in &locators_noloopback {
-            tracing::info!("Zenoh can be reached at: {}", locator);
+    pub fn update_locators(&self) -> bool {
+        let mut locators = self.state.locators.write().unwrap();
+        let mut locators_noloopback = self.state.locators_noloopback.write().unwrap();
+        let new_locators = self.manager().get_locators();
+        let new_locators_noloopback = self.manager().get_locators_noloopback();
+
+        if are_locators_equal(&locators, &new_locators)
+            && are_locators_equal(&locators_noloopback, &new_locators_noloopback)
+        {
+            return false;
         }
+
+        if tracing::enabled!(tracing::Level::INFO) {
+            for locator in &new_locators_noloopback {
+                if !locators.contains(locator) {
+                    tracing::info!("Zenoh can be reached at: {}", locator);
+                }
+            }
+            for old_locator in &*locators_noloopback {
+                if !new_locators.contains(old_locator) {
+                    tracing::info!("Zenoh can no longer be reached at: {}", old_locator);
+                }
+            }
+        }
+        *locators = new_locators;
+        *locators_noloopback = new_locators_noloopback;
+        true
     }
 
     pub fn get_interfaces(names: &str) -> Vec<IpAddr> {
@@ -1076,98 +1065,9 @@ impl Runtime {
             .map(|peers| peers[0])
     }
 
-    pub(crate) async fn scout<Fut, F>(
-        sockets: &[ScoutSocket],
-        matcher: WhatAmIMatcher,
-        mcast_addr: &SocketAddr,
-        f: F,
-    ) where
-        F: Fn(HelloProto) -> Fut + std::marker::Send + std::marker::Sync + Clone,
-        Fut: Future<Output = Loop> + std::marker::Send,
-        Self: Sized,
-    {
-        let send = async {
-            let mut delay = SCOUT_INITIAL_PERIOD;
-
-            let scout: ScoutingMessage = Scout {
-                version: zenoh_protocol::VERSION,
-                what: matcher,
-                zid: None,
-            }
-            .into();
-            let mut wbuf = vec![];
-            let mut writer = wbuf.writer();
-            let codec = Zenoh080::new();
-            codec.write(&mut writer, &scout).unwrap();
-
-            loop {
-                for socket in sockets {
-                    tracing::trace!(
-                        "Send {:?} to {} on interface {}",
-                        scout.body,
-                        mcast_addr,
-                        socket.iface
-                    );
-                    if let Err(err) = socket.send_multicast(wbuf.as_slice(), *mcast_addr).await {
-                        tracing::debug!(
-                            "Unable to send {:?} to {} on interface {}: {}",
-                            scout.body,
-                            mcast_addr,
-                            socket.iface,
-                            err
-                        );
-                    }
-                }
-                tokio::time::sleep(delay).await;
-                if delay * SCOUT_PERIOD_INCREASE_FACTOR <= SCOUT_MAX_PERIOD {
-                    delay *= SCOUT_PERIOD_INCREASE_FACTOR;
-                }
-            }
-        };
-        let recvs = futures::future::select_all(sockets.iter().map(move |socket| {
-            let f = f.clone();
-            async move {
-                let mut buf = vec![0; RCV_BUF_SIZE];
-                loop {
-                    match socket.socket.recv_from(&mut buf).await {
-                        Ok((n, peer)) => {
-                            let mut reader = buf.as_slice()[..n].reader();
-                            let codec = Zenoh080::new();
-                            let res: Result<ScoutingMessage, DidntRead> = codec.read(&mut reader);
-                            if let Ok(msg) = res {
-                                tracing::trace!("Received {:?} from {}", msg.body, peer);
-                                if let ScoutingBody::Hello(hello) = &msg.body {
-                                    if matcher.matches(hello.whatami) {
-                                        if let Loop::Break = f(hello.clone()).await {
-                                            break;
-                                        }
-                                    } else {
-                                        tracing::warn!("Received unexpected Hello: {:?}", msg.body);
-                                    }
-                                }
-                            } else {
-                                tracing::trace!(
-                                    "Received unexpected UDP datagram from {}: {:?}",
-                                    peer,
-                                    &buf.as_slice()[..n]
-                                );
-                            }
-                        }
-                        Err(e) => tracing::debug!("Error receiving UDP datagram: {}", e),
-                    }
-                }
-            }
-            .boxed()
-        }));
-        tokio::select! {
-            _ = send => {},
-            _ = recvs => {},
-        }
-    }
-
     /// Returns `true` if a new Transport instance is established with `zid` or had already been established.
     #[must_use]
-    async fn connect(&self, zid: &ZenohIdProto, scouted_locators: &[Locator]) -> bool {
+    pub(super) async fn connect(&self, zid: &ZenohIdProto, scouted_locators: &[Locator]) -> bool {
         if scouted_locators.is_empty() {
             return false;
         }
@@ -1176,6 +1076,12 @@ impl Runtime {
             tracing::debug!("Already connecting to {}. Ignore.", zid);
             return false;
         }
+        // Cleared however this returns: a scouting restart drops this future mid-dial, and an
+        // entry left behind would make every later attempt to `zid` "already connecting".
+        let pending = PendingConnection {
+            runtime: self,
+            zid: *zid,
+        };
 
         const ERR: &str = "Unable to connect to newly scouted peer";
 
@@ -1202,7 +1108,6 @@ impl Runtime {
                 "Already connecting to locators of {} (connect configuration). Ignore.",
                 zid
             );
-            self.remove_pending_connection(zid).await;
             return false;
         }
 
@@ -1266,7 +1171,7 @@ impl Runtime {
             }
         }
 
-        self.remove_pending_connection(zid).await;
+        drop(pending);
 
         if self.manager().get_transport_unicast(zid).await.is_none() {
             tracing::warn!(
@@ -1306,158 +1211,6 @@ impl Runtime {
             }
         } else {
             true
-        }
-    }
-
-    async fn connect_first(
-        &self,
-        sockets: &[ScoutSocket],
-        what: WhatAmIMatcher,
-        addr: &SocketAddr,
-        timeout: std::time::Duration,
-    ) -> ZResult<()> {
-        let scout = async {
-            Runtime::scout(sockets, what, addr, move |hello| async move {
-                tracing::info!("Found {:?}", hello);
-                if !hello.locators.is_empty() {
-                    if self.connect(&hello.zid, &hello.locators).await {
-                        return Loop::Break;
-                    }
-                } else {
-                    tracing::debug!("Received Hello with no locators: {:?}", hello);
-                }
-                Loop::Continue
-            })
-            .await;
-            Ok(())
-        };
-        let timeout = async {
-            tokio::time::sleep(timeout).await;
-            bail!("timeout")
-        };
-        tokio::select! {
-            res = scout => { res },
-            res = timeout => { res }
-        }
-    }
-
-    async fn autoconnect_all(
-        &self,
-        ucast_sockets: &[ScoutSocket],
-        autoconnect: AutoConnect,
-        addr: &SocketAddr,
-    ) {
-        Runtime::scout(
-            ucast_sockets,
-            autoconnect.matcher(),
-            addr,
-            move |hello| async move {
-                if hello.locators.is_empty() {
-                    tracing::debug!("Received Hello with no locators: {:?}", hello);
-                } else if autoconnect.should_autoconnect(hello.zid, hello.whatami) {
-                    self.connect_peer(&hello.zid, &hello.locators).await;
-                }
-                Loop::Continue
-            },
-        )
-        .await
-    }
-
-    /// Locators advertised in a scouting [`HelloProto`] to `peer`.
-    ///
-    /// Loopback peers get loopback locators; public locators intentionally
-    /// exclude loopback.
-    fn get_hello_locators(&self, peer: &SocketAddr) -> Vec<Locator> {
-        if peer.ip().is_loopback() {
-            self.get_locators()
-        } else {
-            self.get_locators_noloopback()
-        }
-    }
-
-    async fn responder(&self, mcast_socket: &UdpSocket, ucast_sockets: &[ScoutSocket]) {
-        fn get_best_match<'a>(
-            addr: &IpAddr,
-            sockets: &'a [ScoutSocket],
-        ) -> Option<&'a ScoutSocket> {
-            fn octets(addr: &IpAddr) -> Vec<u8> {
-                match addr {
-                    IpAddr::V4(addr) => addr.octets().to_vec(),
-                    IpAddr::V6(addr) => addr.octets().to_vec(),
-                }
-            }
-            fn matching_octets(addr: &IpAddr, sock: &ScoutSocket) -> usize {
-                octets(addr)
-                    .iter()
-                    .zip(octets(&sock.iface))
-                    .map(|(x, y)| x.cmp(&y))
-                    .position(|ord| ord != std::cmp::Ordering::Equal)
-                    .unwrap_or_else(|| octets(addr).len())
-            }
-            sockets.iter().max_by(|sock1, sock2| {
-                matching_octets(addr, sock1).cmp(&matching_octets(addr, sock2))
-            })
-        }
-
-        let mut buf = vec![0; RCV_BUF_SIZE];
-        let local_addrs: Vec<SocketAddr> = ucast_sockets
-            .iter()
-            .filter_map(|sock| {
-                sock.socket
-                    .local_addr()
-                    .ok()
-                    .map(|addr| (sock.iface, addr.port()))
-            })
-            .map(|(iface, port)| SocketAddr::new(iface, port))
-            .collect();
-        tracing::debug!("Waiting for UDP datagram...");
-        loop {
-            let (n, peer) = mcast_socket.recv_from(&mut buf).await.unwrap();
-            if local_addrs.contains(&peer) {
-                tracing::trace!("Ignore UDP datagram from own socket");
-                continue;
-            }
-
-            let mut reader = buf.as_slice()[..n].reader();
-            let codec = Zenoh080::new();
-            let res: Result<ScoutingMessage, DidntRead> = codec.read(&mut reader);
-            if let Ok(msg) = res {
-                tracing::trace!("Received {:?} from {}", msg.body, peer);
-                if let ScoutingBody::Scout(Scout { what, .. }) = &msg.body {
-                    if what.matches(self.whatami()) {
-                        let mut wbuf = vec![];
-                        let mut writer = wbuf.writer();
-                        let codec = Zenoh080::new();
-
-                        let zid = self.manager().zid();
-                        let hello: ScoutingMessage = HelloProto {
-                            version: zenoh_protocol::VERSION,
-                            whatami: self.whatami(),
-                            zid,
-                            locators: self.get_hello_locators(&peer),
-                        }
-                        .into();
-                        let socket = get_best_match(&peer.ip(), ucast_sockets).unwrap();
-                        tracing::trace!(
-                            "Send {:?} to {} on interface {}",
-                            hello.body,
-                            peer,
-                            socket.iface
-                        );
-                        codec.write(&mut writer, &hello).unwrap();
-
-                        if let Err(err) = socket.socket.send_to(wbuf.as_slice(), peer).await {
-                            tracing::error!("Unable to send {:?} to {}: {}", hello.body, peer, err);
-                        }
-                    }
-                }
-            } else {
-                tracing::trace!(
-                    "Received unexpected UDP datagram from {}: {:?}",
-                    peer,
-                    &buf.as_slice()[..n]
-                );
-            }
         }
     }
 
@@ -1582,6 +1335,24 @@ impl Runtime {
     }
 }
 
+/// Clears `zid` from the runtime's pending connections when dropped.
+struct PendingConnection<'a> {
+    runtime: &'a Runtime,
+    zid: ZenohIdProto,
+}
+
+impl Drop for PendingConnection<'_> {
+    fn drop(&mut self) {
+        self.runtime.state.remove_pending_connection(&self.zid);
+    }
+}
+
+fn are_locators_equal(a: &[Locator], b: &[Locator]) -> bool {
+    use std::collections::hash_map::RandomState;
+    a.len() == b.len()
+        && HashSet::<&Locator, RandomState>::from_iter(a.iter()) == HashSet::from_iter(b.iter())
+}
+
 #[cfg(test)]
 mod tests {
     use tokio::time::{timeout, Duration};
@@ -1599,7 +1370,7 @@ mod tests {
         let zid = ZenohIdProto::rand();
 
         assert!(!runtime.connect(&zid, &[]).await);
-        assert!(!runtime.remove_pending_connection(&zid).await);
+        assert!(!runtime.state.remove_pending_connection(&zid));
     }
 
     #[tokio::test]
@@ -1613,7 +1384,121 @@ mod tests {
         let locator = "tcp/localhost:12345".parse().unwrap();
 
         assert!(!runtime.connect(&zid, &[locator]).await);
-        assert!(!runtime.remove_pending_connection(&zid).await);
+        assert!(!runtime.state.remove_pending_connection(&zid));
+    }
+
+    /// A peer that accepts the TCP connection and never answers holds the dial; cancelling it, as
+    /// a scouting restart does, must not leave the peer pending.
+    #[cfg(feature = "transport_tcp")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cancelled_connect_does_not_leave_connection_pending() {
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = silent.local_addr().unwrap().port();
+        let held = tokio::spawn(async move {
+            let mut accepted = Vec::new();
+            while let Ok((stream, _)) = silent.accept().await {
+                accepted.push(stream);
+            }
+        });
+        let runtime = RuntimeBuilder::new(Config::default())
+            .build()
+            .await
+            .unwrap();
+        let zid = ZenohIdProto::rand();
+        let locator: Locator = format!("tcp/127.0.0.1:{port}").parse().unwrap();
+
+        assert!(timeout(
+            Duration::from_millis(300),
+            runtime.connect(&zid, &[locator])
+        )
+        .await
+        .is_err());
+        assert!(!runtime.state.remove_pending_connection(&zid));
+        held.abort();
+    }
+
+    /// A router that announces new locators, as the endpoint poll does on a network change, stays
+    /// in its neighbours' link-state graph, so what is routed to it keeps arriving.
+    #[cfg(feature = "transport_tcp")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn announcing_new_locators_keeps_the_router_routed() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        fn free_port() -> u16 {
+            std::net::TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port()
+        }
+        fn router(listen: Option<u16>, connect: &[u16]) -> Config {
+            let mut config = Config::default();
+            config.insert_json5("mode", r#""router""#).unwrap();
+            let listen: Vec<String> = listen
+                .iter()
+                .map(|port| format!(r#""tcp/127.0.0.1:{port}""#))
+                .collect();
+            config
+                .insert_json5("listen/endpoints", &format!("[{}]", listen.join(",")))
+                .unwrap();
+            let connect: Vec<String> = connect
+                .iter()
+                .map(|port| format!(r#""tcp/127.0.0.1:{port}""#))
+                .collect();
+            config
+                .insert_json5("connect/endpoints", &format!("[{}]", connect.join(",")))
+                .unwrap();
+            config
+                .insert_json5("scouting/multicast/enabled", "false")
+                .unwrap();
+            config
+        }
+        async fn delivered(publisher: &crate::Session, received: &AtomicUsize) -> bool {
+            let before = received.load(Ordering::SeqCst);
+            for _ in 0..25 {
+                publisher.put("test/relocated", "x").await.unwrap();
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                if received.load(Ordering::SeqCst) > before {
+                    return true;
+                }
+            }
+            false
+        }
+
+        let (r_port, h1_port) = (free_port(), free_port());
+        let r = crate::open(router(Some(r_port), &[])).await.unwrap();
+        let h1 = crate::open(router(Some(h1_port), &[r_port])).await.unwrap();
+        let h2 = crate::open(router(None, &[r_port, h1_port])).await.unwrap();
+        let received = Arc::new(AtomicUsize::new(0));
+        let counter = received.clone();
+        let _subscriber = h1
+            .declare_subscriber("test/relocated")
+            .callback(move |_| {
+                counter.fetch_add(1, Ordering::SeqCst);
+            })
+            .await
+            .unwrap();
+        assert!(delivered(&h2, &received).await);
+
+        {
+            let runtime = h1.runtime().static_runtime().unwrap();
+            let tables = &runtime.state.router.tables;
+            let _ctrl_lock = zlock!(tables.ctrl_lock);
+            let mut tables = zwrite!(tables.tables);
+            tables
+                .hats
+                .iter_mut()
+                .for_each(|(_region, hat)| hat.update_self_locators());
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(delivered(&h2, &received).await);
+
+        h2.close().await.unwrap();
+        h1.close().await.unwrap();
+        r.close().await.unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread")]

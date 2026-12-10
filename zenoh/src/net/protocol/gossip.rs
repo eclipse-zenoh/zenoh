@@ -530,4 +530,21 @@ impl Gossip {
 
         vec![]
     }
+
+    pub(crate) fn update_locators(&mut self) {
+        self.graph[self.idx].sn += 1;
+        // With its links, as for `Network`: a multihop receiver replaces the node's links with the
+        // ones a newer link state carries.
+        self.send_on_links(
+            vec![(
+                self.idx,
+                Details {
+                    zid: false,
+                    locators: true,
+                    links: true,
+                },
+            )],
+            |link| link.transport.get_whatami().unwrap_or(WhatAmI::Peer) == WhatAmI::Router,
+        );
+    }
 }

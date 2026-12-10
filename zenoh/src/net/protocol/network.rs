@@ -1010,6 +1010,23 @@ impl Network {
         }
     }
 
+    pub(crate) fn update_locators(&mut self) {
+        self.graph[self.idx].sn += 1;
+        // With its links: a newer link state replaces the node's links, so one without them would
+        // detach this router from every neighbour's graph.
+        self.send_on_links(
+            vec![(
+                self.idx,
+                Details {
+                    zid: false,
+                    locators: true,
+                    links: true,
+                },
+            )],
+            |link| link.transport.get_whatami().unwrap_or(WhatAmI::Peer) == WhatAmI::Router,
+        );
+    }
+
     fn disconnected_nodes_when_removing(
         &self,
         dropped_zid: Option<&ZenohIdProto>,
