@@ -12,7 +12,7 @@
 //   ZettaScale Zenoh Team, <zenoh@zettascale.tech>
 //
 use std::{
-    collections::HashMap,
+    collections::{hash_map::Entry, HashMap},
     fmt,
     sync::{
         atomic::{AtomicUsize, Ordering::SeqCst},
@@ -42,7 +42,7 @@ use crate::unicast::establishment::ext::multilink::MultiLink;
 use crate::{
     unicast::{
         lowlatency::transport::TransportUnicastLowlatency,
-        transport_unicast_inner::{InitTransportError, TransportUnicastTrait},
+        transport_unicast_inner::{InitTransportError, TransportStatus, TransportUnicastTrait},
         universal::transport::TransportUnicastUniversal,
         TransportConfigUnicast, TransportUnicast,
     },
@@ -366,12 +366,13 @@ impl TransportManager {
             }
         }
 
-        let mut tu_guard = zasynclock!(self.state.unicast.transports)
-            .drain()
-            .map(|(_, v)| v)
-            .collect::<Vec<Arc<dyn TransportUnicastTrait>>>();
-        for tu in tu_guard.drain(..) {
-            let _ = tu.close(close::reason::GENERIC).await;
+        // Each transport removes its own entry after notifying its close callback.
+        let transports = zasynclock!(self.state.unicast.transports)
+            .values()
+            .cloned()
+            .collect::<Vec<_>>();
+        for transport in transports {
+            let _ = transport.close(close::reason::GENERIC).await;
         }
     }
 
@@ -711,14 +712,10 @@ impl TransportManager {
         };
 
         // Add the link to the transport
-        let (start_tx, start_rx, ack, add_link_guard) =
-            match t.add_link(link, other_initial_sn, other_lease).await {
-                Ok(val) => val,
-                Err(e) => {
-                    let _ = t.close(e.3).await;
-                    return Err(InitTransportError::Link(Box::new(e)));
-                }
-            };
+        let (start_tx, start_rx, ack, add_link_guard) = t
+            .add_link(link, other_initial_sn, other_lease)
+            .await
+            .map_err(|e| InitTransportError::Link(Box::new(e)))?;
 
         macro_rules! transport_error {
             ($s:expr, $reason:expr) => {
@@ -928,15 +925,19 @@ impl TransportManager {
             .collect()
     }
 
-    pub(super) async fn del_transport_unicast(&self, peer: &ZenohIdProto) -> ZResult<()> {
-        zasynclock!(self.state.unicast.transports)
-            .remove(peer)
-            .ok_or_else(|| {
-                let e = zerror!("Can not delete the transport of peer: {}", peer);
-                tracing::trace!("{}", e);
-                e
-            })?;
-        Ok(())
+    pub(super) async fn del_transport_unicast(
+        &self,
+        peer: &ZenohIdProto,
+        status: &Arc<AsyncMutex<TransportStatus>>,
+    ) {
+        // The caller holds its status lock through deregistration. Handshakes release
+        // the map lock before acquiring the status lock of a registered transport.
+        let mut transports = zasynclock!(self.state.unicast.transports);
+        if let Entry::Occupied(entry) = transports.entry(*peer) {
+            if Arc::ptr_eq(entry.get().status(), status) {
+                entry.remove();
+            }
+        }
     }
 
     pub(crate) async fn handle_new_link_unicast(&self, link: LinkUnicast) {

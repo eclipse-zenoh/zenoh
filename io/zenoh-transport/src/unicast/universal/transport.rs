@@ -39,7 +39,10 @@ use crate::{
     unicast::{
         authentication::TransportAuthId,
         link::{LinkUnicastWithOpenAck, TransportLinkUnicastDirection},
-        transport_unicast_inner::{AddLinkResult, TransportStatus, TransportUnicastTrait},
+        transport_unicast_inner::{
+            is_notifying_closed, notify_closed, AddLinkResult, TransportStatus,
+            TransportUnicastTrait,
+        },
         universal::link::TransportLinkUnicastUniversal,
         TransportConfigUnicast,
     },
@@ -158,27 +161,34 @@ impl TransportUnicastUniversal {
             self.config.zid
         );
 
-        // Mark the transport as no longer alive and keep the lock
-        // to avoid concurrent new_transport and closing/closed notifications
-        let mut status_guard = self.get_status().await;
-        *status_guard = TransportStatus::Closed;
-        let callback = self.callback.close();
-
-        // Close all the links
-        let mut links = zwrite!(self.links).take();
-        for l in links.drain(..) {
-            let _ = l.close().await;
+        if is_notifying_closed(&self.status) {
+            return Ok(());
         }
 
-        // Notify the callback that we have closed the transport
-        if let Some(cb) = callback {
-            cb.closed();
+        let mut status = zasynclock!(self.status);
+        if matches!(
+            *status,
+            TransportStatus::Uninitialized | TransportStatus::Alive
+        ) {
+            let callback = self.callback.close().cloned();
+            let links = zwrite!(self.links).take();
+            *status = TransportStatus::Closing(Box::pin(async move {
+                for link in links {
+                    let _ = link.close().await;
+                }
+                callback
+            }));
         }
-        // Delete the transport on the manager - this should be the last step to ensure that no new transport to the same peer can be added while we are closing this transport.
-        // We also drop the status_guard, to avoid deadlock due to different lock acquisition order in init_existing_transport unicast.
-        // The lock is no longer needed at this point, as we have already marked the transport as not alive and taken the callback to notify it of the closure.
-        drop(status_guard);
-        let _ = self.manager.del_transport_unicast(&self.config.zid).await;
+        if let TransportStatus::Closing(shutdown) = &mut *status {
+            let callback = shutdown.await;
+            *status = TransportStatus::Closed;
+            if let Some(callback) = callback {
+                notify_closed(&self.status, callback.as_ref());
+            }
+        }
+        self.manager
+            .del_transport_unicast(&self.config.zid, &self.status)
+            .await;
         Ok(())
     }
 
@@ -244,8 +254,11 @@ impl TransportUnicastUniversal {
                 Ok(status_guard)
             }
             TransportStatus::Alive => Ok(status_guard),
-            TransportStatus::Closed => {
-                let e = zerror!("Transport with peer {} is closed", self.config.zid);
+            TransportStatus::Closing(_) | TransportStatus::Closed => {
+                let e = zerror!(
+                    "Transport with peer {} is closing or closed",
+                    self.config.zid
+                );
                 tracing::trace!("{}", e);
                 Err(e.into())
             }
@@ -353,8 +366,8 @@ impl TransportUnicastTrait for TransportUnicastUniversal {
         self.callback.set(callback)
     }
 
-    async fn get_status(&self) -> AsyncMutexGuard<'_, TransportStatus> {
-        zasynclock!(self.status)
+    fn status(&self) -> &Arc<AsyncMutex<TransportStatus>> {
+        &self.status
     }
 
     fn get_zid(&self) -> ZenohIdProto {

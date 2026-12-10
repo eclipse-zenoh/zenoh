@@ -140,18 +140,6 @@ impl TransportUnicastLowlatency {
         })
     }
 
-    pub(super) async fn send_async(&self, msg: TransportMessageLowLatencyRef<'_>) -> ZResult<()> {
-        let guard = zasyncwrite!(self.link);
-        let link = &guard.as_ref().ok_or_else(|| zerror!("No link"))?.link;
-        send_with_link(
-            link,
-            msg,
-            #[cfg(feature = "stats")]
-            self.link_stats.get().unwrap(),
-        )
-        .await
-    }
-
     pub(super) fn start_keepalive(&self, keep_alive: Duration) {
         let c_transport = self.clone();
         let token = self.token.child_token();

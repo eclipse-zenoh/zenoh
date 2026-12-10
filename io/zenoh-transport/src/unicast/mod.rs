@@ -12,6 +12,8 @@
 //   ZettaScale Zenoh Team, <zenoh@zettascale.tech>
 //
 pub mod authentication;
+#[cfg(test)]
+mod close_tests;
 pub mod establishment;
 pub(crate) mod link;
 pub(crate) mod lowlatency;

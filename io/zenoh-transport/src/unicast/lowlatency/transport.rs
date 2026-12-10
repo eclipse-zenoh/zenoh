@@ -32,13 +32,17 @@ use zenoh_protocol::{
 };
 use zenoh_result::{zerror, ZResult};
 
+use super::link::send_with_link;
 #[cfg(feature = "shared-memory")]
 use crate::common::shm::shm_context::UnicastTransportShmContext;
 use crate::{
     unicast::{
         authentication::TransportAuthId,
         link::{LinkUnicastWithOpenAck, TransportLinkUnicast},
-        transport_unicast_inner::{AddLinkResult, TransportStatus, TransportUnicastTrait},
+        transport_unicast_inner::{
+            is_notifying_closed, notify_closed, AddLinkResult, TransportStatus,
+            TransportUnicastTrait,
+        },
         TransportConfigUnicast,
     },
     TransportManager, TransportPeerEventHandler,
@@ -101,54 +105,73 @@ impl TransportUnicastLowlatency {
     /*           TERMINATION             */
     /*************************************/
     pub(super) async fn finalize(&self, reason: u8) -> ZResult<()> {
-        tracing::debug!(
-            "[{}] Finalizing transport with peer: {}",
-            self.manager.config.zid,
-            self.config.zid
-        );
-
-        // Send close message on the link
-        let close = TransportMessageLowLatencyRef {
-            body: TransportBodyLowLatencyRef::Close(Close {
-                reason,
-                session: false,
-            }),
-        };
-        let _ = self.send_async(close).await;
-
-        // Terminate and clean up the transport
-        self.delete().await
+        self.delete_inner(Some(reason)).await
     }
 
     pub(super) async fn delete(&self) -> ZResult<()> {
+        self.delete_inner(None).await
+    }
+
+    async fn delete_inner(&self, reason: Option<u8>) -> ZResult<()> {
         tracing::debug!(
             "[{}] Deleting transport with peer: {}",
             self.manager.config.zid,
             self.config.zid
         );
-        // Mark the transport as no longer alive and keep the lock
-        // to avoid concurrent new_transport and closing/closed notifications
-        let mut status_guard = self.get_status().await;
-        *status_guard = TransportStatus::Closed;
-
-        // Close and drop the link
-        self.token.cancel();
-        self.tracker.close();
-        self.tracker.wait().await;
-
-        if let Some(val) = zasyncwrite!(self.link).as_ref() {
-            let _ = val.close(Some(close::reason::GENERIC)).await;
+        if is_notifying_closed(&self.status) {
+            return Ok(());
         }
-        let callback = zwrite!(self.callback).take();
-        // Notify the callback that we have closed the transport
-        if let Some(cb) = callback.as_ref() {
-            cb.closed();
+
+        let mut status = zasynclock!(self.status);
+        if matches!(
+            *status,
+            TransportStatus::Uninitialized | TransportStatus::Alive
+        ) {
+            let token = self.token.clone();
+            let tracker = self.tracker.clone();
+            let link = self.link.clone();
+            let callback = self.callback.clone();
+            #[cfg(feature = "stats")]
+            let stats = self.link_stats.clone();
+            *status = TransportStatus::Closing(Box::pin(async move {
+                token.cancel();
+                tracker.close();
+                tracker.wait().await;
+
+                // Take the link before the network writes so a paused close
+                // does not retain its write lock.
+                let link = zasyncwrite!(link).take();
+                if let Some(link) = link {
+                    if let Some(reason) = reason {
+                        let message = TransportMessageLowLatencyRef {
+                            body: TransportBodyLowLatencyRef::Close(Close {
+                                reason,
+                                session: false,
+                            }),
+                        };
+                        let _ = send_with_link(
+                            &link.link,
+                            message,
+                            #[cfg(feature = "stats")]
+                            stats.get().unwrap(),
+                        )
+                        .await;
+                    }
+                    let _ = link.close(Some(close::reason::GENERIC)).await;
+                }
+                zwrite!(callback).take()
+            }));
         }
-        // Delete the transport on the manager - this should be the last step to ensure that no new transport to the same peer can be added while we are closing this transport.
-        // We also drop the status_guard, to avoid deadlock due to different lock acquisition order in init_existing_transport unicast.
-        // The lock is no longer needed at this point, as we have already marked the transport as not alive and taken the callback to notify it of the closure.
-        drop(status_guard);
-        let _ = self.manager.del_transport_unicast(&self.config.zid).await;
+        if let TransportStatus::Closing(shutdown) = &mut *status {
+            let callback = shutdown.await;
+            *status = TransportStatus::Closed;
+            if let Some(callback) = callback {
+                notify_closed(&self.status, callback.as_ref());
+            }
+        }
+        self.manager
+            .del_transport_unicast(&self.config.zid, &self.status)
+            .await;
         Ok(())
     }
 
@@ -164,8 +187,11 @@ impl TransportUnicastLowlatency {
                 Ok(status_guard)
             }
             TransportStatus::Alive => Ok(status_guard),
-            TransportStatus::Closed => {
-                let e = zerror!("Transport with peer {} is closed", self.config.zid);
+            TransportStatus::Closing(_) | TransportStatus::Closed => {
+                let e = zerror!(
+                    "Transport with peer {} is closing or closed",
+                    self.config.zid
+                );
                 tracing::trace!("{}", e);
                 Err(e.into())
             }
@@ -182,8 +208,8 @@ impl TransportUnicastTrait for TransportUnicastLowlatency {
         *zwrite!(self.callback) = Some(callback);
     }
 
-    async fn get_status(&self) -> AsyncMutexGuard<'_, TransportStatus> {
-        zasynclock!(self.status)
+    fn status(&self) -> &Arc<AsyncMutex<TransportStatus>> {
+        &self.status
     }
 
     fn get_links(&self) -> Vec<Link> {
