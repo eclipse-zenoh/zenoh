@@ -17,9 +17,9 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::{
     cmp::PartialEq,
-    fmt, iter,
+    fmt, iter, mem,
     ops::{Index, IndexMut, RangeBounds},
-    ptr, slice,
+    slice,
 };
 
 #[derive(Clone, Eq)]
@@ -37,10 +37,13 @@ impl<T> SingleOrVecInner<T> {
     fn push(&mut self, value: T) {
         match self {
             SingleOrVecInner::Vec(vec) if vec.capacity() == 0 => *self = Self::Single(value),
-            SingleOrVecInner::Single(first) => unsafe {
-                let first = ptr::read(first);
-                ptr::write(self, Self::Vec(vec![first, value]));
-            },
+            SingleOrVecInner::Single(_) => {
+                if let SingleOrVecInner::Single(first) =
+                    mem::replace(self, SingleOrVecInner::Vec(Vec::new()))
+                {
+                    *self = Self::Vec(vec![first, value]);
+                }
+            }
             SingleOrVecInner::Vec(vec) => vec.push(value),
         }
     }
@@ -128,16 +131,17 @@ impl<T> SingleOrVec<T> {
     }
 
     fn vectorize(&mut self) -> &mut Vec<T> {
-        if let SingleOrVecInner::Single(v) = &self.0 {
-            unsafe {
-                let v = core::ptr::read(v);
-                core::ptr::write(&mut self.0, SingleOrVecInner::Vec(vec![v]))
-            };
+        if matches!(self.0, SingleOrVecInner::Single(_)) {
+            if let SingleOrVecInner::Single(v) =
+                mem::replace(&mut self.0, SingleOrVecInner::Vec(Vec::new()))
+            {
+                self.0 = SingleOrVecInner::Vec(vec![v]);
+            }
         }
-        let SingleOrVecInner::Vec(v) = &mut self.0 else {
-            unsafe { core::hint::unreachable_unchecked() }
-        };
-        v
+        match &mut self.0 {
+            SingleOrVecInner::Vec(v) => v,
+            SingleOrVecInner::Single(_) => unreachable!(),
+        }
     }
 
     pub fn get(&self, index: usize) -> Option<&T> {
@@ -204,14 +208,17 @@ impl<T> Iterator for Drain<'_, T> {
     fn next(&mut self) -> Option<Self::Item> {
         match &mut self.inner {
             DrainInner::Vec(drain) => drain.next(),
-            DrainInner::Single(inner) => match unsafe { core::ptr::read(*inner) } {
-                SingleOrVecInner::Single(value) => unsafe {
-                    core::ptr::write(*inner, SingleOrVecInner::Vec(Vec::new()));
-                    Some(value)
-                },
-                SingleOrVecInner::Vec(_) => None,
-            },
-            _ => None,
+            DrainInner::Single(_) => {
+                let DrainInner::Single(inner) = mem::replace(&mut self.inner, DrainInner::Done)
+                else {
+                    unreachable!()
+                };
+                match mem::replace(inner, SingleOrVecInner::Vec(Vec::new())) {
+                    SingleOrVecInner::Single(value) => Some(value),
+                    SingleOrVecInner::Vec(_) => None,
+                }
+            }
+            DrainInner::Done => None,
         }
     }
 }
@@ -304,5 +311,92 @@ impl<T> Index<usize> for SingleOrVec<T> {
 impl<T> IndexMut<usize> for SingleOrVec<T> {
     fn index_mut(&mut self, index: usize) -> &mut Self::Output {
         &mut self.as_mut()[index]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::{string::String, sync::Arc, vec::Vec};
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    struct DropCounter(Arc<AtomicUsize>);
+
+    impl Drop for DropCounter {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn push_and_insert_transitions() {
+        let mut sov = SingleOrVec::empty();
+        assert!(sov.is_empty());
+        assert_eq!(sov.len(), 0);
+
+        sov.push(String::from("one"));
+        assert_eq!(sov.len(), 1);
+        assert_eq!(sov.as_ref(), &["one"]);
+
+        // Single -> Vec via push
+        sov.push(String::from("two"));
+        assert_eq!(sov.len(), 2);
+        assert_eq!(sov.as_ref(), &["one", "two"]);
+
+        // Single -> Vec via insert (vectorize)
+        let mut sov2 = SingleOrVec::empty();
+        sov2.push(String::from("b"));
+        sov2.insert(0, String::from("a"));
+        sov2.insert(2, String::from("c"));
+        assert_eq!(sov2.as_ref(), &["a", "b", "c"]);
+    }
+
+    #[test]
+    fn drain_single_exhausted_and_dropped_early() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let mut sov = SingleOrVec::empty();
+        sov.push(DropCounter(drops.clone()));
+
+        {
+            let mut drain = sov.drain(..);
+            let item = drain.next();
+            assert!(item.is_some());
+            // Repeated calls after exhaustion must return None cleanly.
+            assert!(drain.next().is_none());
+            assert!(drain.next().is_none());
+            drop(item);
+        }
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert!(sov.is_empty());
+
+        // Dropping Drain without iterating must still remove and drop the single item once.
+        sov.push(DropCounter(drops.clone()));
+        drop(sov.drain(..));
+        assert_eq!(drops.load(Ordering::SeqCst), 2);
+        assert!(sov.is_empty());
+
+        // Non-matching range leaves Single intact.
+        sov.push(DropCounter(drops.clone()));
+        assert_eq!(sov.drain(1..).count(), 0);
+        assert_eq!(sov.len(), 1);
+        assert_eq!(drops.load(Ordering::SeqCst), 2);
+        drop(sov);
+        assert_eq!(drops.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn drain_and_into_iter_vec() {
+        let mut sov = SingleOrVec::empty();
+        sov.push(String::from("a"));
+        sov.push(String::from("b"));
+        sov.push(String::from("c"));
+
+        let drained: Vec<_> = sov.drain(1..2).collect();
+        assert_eq!(drained, vec![String::from("b")]);
+        assert_eq!(sov.as_ref(), &["a", "c"]);
+
+        let collected: Vec<_> = sov.into_iter().collect();
+        assert_eq!(collected, vec![String::from("a"), String::from("c")]);
     }
 }
