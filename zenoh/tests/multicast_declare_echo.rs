@@ -109,6 +109,10 @@ fn peer_config(group: SocketAddrV4) -> Config {
             &JOIN_INTERVAL_MS.to_string(),
         )
         .unwrap();
+    // Subscribers are declared again once per lease: keep that out of the observation window.
+    config
+        .insert_json5("transport/link/tx/lease", "60000")
+        .unwrap();
     config
 }
 

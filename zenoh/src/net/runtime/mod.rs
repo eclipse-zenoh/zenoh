@@ -1180,6 +1180,10 @@ impl TransportEventHandler for RuntimeTransportEventHandler {
                     .state
                     .router
                     .new_transport_multicast(transport.clone(), region)?;
+
+                #[cfg(not(windows))]
+                spawn_multicast_redeclaration(runtime, transport.clone(), region);
+
                 Ok(Arc::new(RuntimeMulticastGroup {
                     runtime: runtime.clone(),
                     transport,
@@ -1232,6 +1236,29 @@ impl TransportPeerEventHandler for RuntimeSession {
     fn as_any(&self) -> &dyn Any {
         self
     }
+}
+
+/// Periodically declares the local subscribers again to a multicast group, once per lease.
+///
+/// Reacting to new peers only is not enough: if just one direction of the link was interrupted, the
+/// peer that has been dropped by the other side does not notice it, and declarations may get lost.
+#[cfg(not(windows))]
+fn spawn_multicast_redeclaration(runtime: &Runtime, transport: TransportMulticast, region: Region) {
+    let weak = Runtime::downgrade(runtime);
+    let period = runtime.manager().config.multicast.lease;
+    runtime.spawn_abortable(async move {
+        loop {
+            tokio::time::sleep(period).await;
+            let Some(runtime) = weak.upgrade() else {
+                break;
+            };
+            match transport.get_peers() {
+                Ok(peers) if peers.is_empty() => {}
+                Ok(_) => runtime.state.router.redeclare_multicast_subscribers(region),
+                Err(_) => break, // the transport is closed
+            }
+        }
+    });
 }
 
 pub(super) struct RuntimeMulticastGroup {

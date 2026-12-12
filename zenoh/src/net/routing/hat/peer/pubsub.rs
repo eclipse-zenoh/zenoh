@@ -144,6 +144,48 @@ impl Hat {
         }
     }
 
+    /// Declares a subscriber to the multicast groups of this region.
+    ///
+    /// Receivers index the subscribers of a multicast peer by id, so each resource needs its own id.
+    /// The id is kept in the group's `local_subs`: declaring the same resource again re-uses it, and
+    /// `unpropagate_subscriber` undeclares it.
+    #[cfg(not(windows))]
+    fn declare_subscriber_to_groups(
+        &self,
+        tables: &TablesData,
+        res: &Arc<Resource>,
+        info: &SubscriberInfo,
+        send_declare: &mut SendDeclare,
+    ) {
+        for mut group in self.multicast_groups(tables).cloned() {
+            let face_hat_mut = self.face_hat_mut(&mut group);
+            let (id, _) = face_hat_mut.local_subs.insert_simple_resource(
+                res.clone(),
+                *info,
+                || face_hat_mut.next_id.fetch_add(1, Ordering::SeqCst),
+                HashSet::from([INITIAL_INTEREST_ID]),
+            );
+
+            tracing::debug!(dst = %group);
+            send_declare(
+                &group.primitives,
+                RoutingContext::with_expr(
+                    Declare {
+                        interest_id: None,
+                        ext_qos: declare::ext::QoSType::DECLARE,
+                        ext_tstamp: None,
+                        ext_nodeid: declare::ext::NodeIdType::DEFAULT,
+                        body: DeclareBody::DeclareSubscriber(DeclareSubscriber {
+                            id,
+                            wire_expr: res.expr().to_string().into(),
+                        }),
+                    },
+                    res.expr().to_string(),
+                ),
+            );
+        }
+    }
+
     fn maybe_unpropagate_subscriber(
         &self,
         face: &mut Arc<FaceState>,
@@ -410,25 +452,20 @@ impl HatPubSubTrait for Hat {
         #[cfg(not(windows))]
         if !self.owns(ctx.src_face) {
             // HACK(regions): if we have a multicast group, we use it to propagate subscribers to upstream gateways.
-            for group in self.multicast_groups(ctx.tables) {
-                tracing::debug!(dst = %group);
-                (ctx.send_declare)(
-                    &group.primitives,
-                    RoutingContext::with_expr(
-                        Declare {
-                            interest_id: None,
-                            ext_qos: declare::ext::QoSType::DECLARE,
-                            ext_tstamp: None,
-                            ext_nodeid: declare::ext::NodeIdType::DEFAULT,
-                            body: DeclareBody::DeclareSubscriber(DeclareSubscriber {
-                                id: SubscriberId::default(),
-                                wire_expr: res.expr().to_string().into(),
-                            }),
-                        },
-                        res.expr().to_string(),
-                    ),
-                );
-            }
+            self.declare_subscriber_to_groups(ctx.tables, &res, &other_info, ctx.send_declare);
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[tracing::instrument(level = "debug", skip_all)]
+    fn redeclare_subscribers_to_groups(
+        &self,
+        tables: &TablesData,
+        subs: HashMap<Arc<Resource>, SubscriberInfo>,
+        send_declare: &mut SendDeclare,
+    ) {
+        for (res, info) in &subs {
+            self.declare_subscriber_to_groups(tables, res, info, send_declare);
         }
     }
 
@@ -438,7 +475,11 @@ impl HatPubSubTrait for Hat {
             return;
         }
 
-        for mut face in self.owned_faces(ctx.tables).cloned() {
+        for mut face in self
+            .owned_faces(ctx.tables)
+            .chain(self.multicast_groups(ctx.tables))
+            .cloned()
+        {
             self.maybe_unpropagate_subscriber(&mut face, &res, ctx.send_declare);
         }
     }
@@ -461,7 +502,7 @@ impl HatPubSubTrait for Hat {
         tables: &TablesData,
         res: Option<&Resource>,
     ) -> HashMap<Arc<Resource>, SubscriberInfo> {
-        self.owned_faces(tables)
+        self.owned_faces_incl_mcast(tables)
             .flat_map(|f| self.face_hat(f).remote_subs.values())
             .filter(|&sub| res.is_none_or(|res| res.matches(sub)))
             .map(|sub| (sub.clone(), SubscriberInfo))

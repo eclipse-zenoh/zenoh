@@ -494,6 +494,16 @@ pub(crate) trait HatPubSubTrait {
         other_info: Option<SubscriberInfo>,
     );
 
+    /// Declare the given subscribers of the other regions again to this region's multicast groups.
+    #[cfg(not(windows))]
+    fn redeclare_subscribers_to_groups(
+        &self,
+        _tables: &TablesData,
+        _subs: HashMap<Arc<Resource>, SubscriberInfo>,
+        _send_declare: &mut SendDeclare,
+    ) {
+    }
+
     /// Unpropagate a subscriber entity.
     fn unpropagate_subscriber(&mut self, ctx: DispatcherContext, res: Arc<Resource>);
 

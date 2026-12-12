@@ -406,6 +406,33 @@ impl Gateway {
         Ok(())
     }
 
+    /// Declares the subscribers of all other regions again to the multicast groups of `region`.
+    ///
+    /// Multicast has no session establishment in which declarations could be exchanged: a peer that
+    /// joined late, restarted, or dropped this node after a lease expiration does not know them.
+    #[cfg(not(windows))]
+    pub(crate) fn redeclare_multicast_subscribers(&self, region: Region) {
+        let mut declares = vec![];
+        {
+            let _ctrl_lock = zlock!(self.tables.ctrl_lock);
+            let mut wtables = zwrite!(self.tables.tables);
+            let tables = &mut *wtables;
+
+            let subs = tables
+                .hats
+                .values()
+                .filter(|hat| hat.region() != region)
+                .flat_map(|hat| hat.remote_subscribers(&tables.data))
+                .collect();
+            tables.hats[region].redeclare_subscribers_to_groups(&tables.data, subs, &mut |p, m| {
+                declares.push((p.clone(), m))
+            });
+        }
+        for (p, m) in declares {
+            m.with_mut(|m| p.send_declare(m));
+        }
+    }
+
     pub fn new_peer_multicast(
         &self,
         transport: TransportMulticast,
