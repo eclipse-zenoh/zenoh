@@ -410,7 +410,18 @@ impl HatPubSubTrait for Hat {
         #[cfg(not(windows))]
         if !self.owns(ctx.src_face) {
             // HACK(regions): if we have a multicast group, we use it to propagate subscribers to upstream gateways.
-            for group in self.multicast_groups(ctx.tables) {
+            for mut group in self.multicast_groups(ctx.tables).cloned() {
+                // Receivers index the subscribers of a multicast peer by id, so each resource needs
+                // its own id. The id is kept in the group's `local_subs`: declaring the same resource
+                // again re-uses it, and `unpropagate_subscriber` undeclares it.
+                let face_hat_mut = self.face_hat_mut(&mut group);
+                let (id, _) = face_hat_mut.local_subs.insert_simple_resource(
+                    res.clone(),
+                    other_info,
+                    || face_hat_mut.next_id.fetch_add(1, Ordering::SeqCst),
+                    HashSet::from([INITIAL_INTEREST_ID]),
+                );
+
                 tracing::debug!(dst = %group);
                 (ctx.send_declare)(
                     &group.primitives,
@@ -421,7 +432,7 @@ impl HatPubSubTrait for Hat {
                             ext_tstamp: None,
                             ext_nodeid: declare::ext::NodeIdType::DEFAULT,
                             body: DeclareBody::DeclareSubscriber(DeclareSubscriber {
-                                id: SubscriberId::default(),
+                                id,
                                 wire_expr: res.expr().to_string().into(),
                             }),
                         },
@@ -438,7 +449,11 @@ impl HatPubSubTrait for Hat {
             return;
         }
 
-        for mut face in self.owned_faces(ctx.tables).cloned() {
+        for mut face in self
+            .owned_faces(ctx.tables)
+            .chain(self.multicast_groups(ctx.tables))
+            .cloned()
+        {
             self.maybe_unpropagate_subscriber(&mut face, &res, ctx.send_declare);
         }
     }

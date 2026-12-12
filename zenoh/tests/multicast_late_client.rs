@@ -124,3 +124,67 @@ async fn late_client_publisher_matches_multicast_subscriber() {
         ztimeout!(session.close()).unwrap();
     }
 }
+
+/// Every subscriber of a multicast peer must be remembered, not only the last declared one:
+/// declarations sent to the group need distinct ids. Undeclaring one must not affect the others.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn late_client_publishers_match_all_multicast_subscribers() {
+    zenoh::init_log_from_env_or("error");
+    let key_exprs = [
+        "test/multicast/many/a",
+        "test/multicast/many/b",
+        "test/multicast/many/c",
+    ];
+    let group = SocketAddrV4::new(Ipv4Addr::new(224, 0, 0, 1), get_free_udp_port());
+
+    let peer01 = ztimeout!(zenoh::open(peer_config(group))).unwrap();
+    let peer02 = ztimeout!(zenoh::open(peer_config(group))).unwrap();
+    let (zid01, zid02) = (peer01.zid(), peer02.zid());
+    ztimeout!(async {
+        while !peer01.info().transports().await.any(|t| t.zid() == &zid02)
+            || !peer02.info().transports().await.any(|t| t.zid() == &zid01)
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+
+    let client02 = open_client(&peer02).await;
+    let mut subs = Vec::new();
+    for key_expr in key_exprs {
+        subs.push(ztimeout!(client02.declare_subscriber(key_expr)).unwrap());
+    }
+    tokio::time::sleep(PROPAGATION).await;
+
+    let client01 = open_client(&peer01).await;
+    assert_eq!(matching(&client01, key_exprs).await, [true, true, true]);
+
+    // Undeclare the first subscriber only. A new client gets a fresh snapshot.
+    ztimeout!(subs.remove(0).undeclare()).unwrap();
+    tokio::time::sleep(PROPAGATION).await;
+    let client03 = open_client(&peer01).await;
+    assert_eq!(matching(&client03, key_exprs).await, [false, true, true]);
+
+    // Declare it again.
+    subs.push(ztimeout!(client02.declare_subscriber(key_exprs[0])).unwrap());
+    tokio::time::sleep(PROPAGATION).await;
+    let client04 = open_client(&peer01).await;
+    assert_eq!(matching(&client04, key_exprs).await, [true, true, true]);
+
+    for session in [client01, client03, client04, client02, peer01, peer02] {
+        ztimeout!(session.close()).unwrap();
+    }
+}
+
+/// Declares one publisher per key expression and reports which of them have a matching subscriber.
+async fn matching<const N: usize>(client: &Session, key_exprs: [&'static str; N]) -> [bool; N] {
+    let mut publishers = Vec::new();
+    for key_expr in key_exprs {
+        publishers.push(ztimeout!(client.declare_publisher(key_expr)).unwrap());
+    }
+    tokio::time::sleep(PROPAGATION).await;
+    let mut result = [false; N];
+    for (result, publisher) in result.iter_mut().zip(&publishers) {
+        *result = ztimeout!(publisher.matching_status()).unwrap().matching();
+    }
+    result
+}
