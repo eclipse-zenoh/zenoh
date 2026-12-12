@@ -144,6 +144,48 @@ impl Hat {
         }
     }
 
+    /// Declares a subscriber to the multicast groups of this region.
+    ///
+    /// Receivers index the subscribers of a multicast peer by id, so each resource needs its own id.
+    /// The id is kept in the group's `local_subs`: declaring the same resource again re-uses it, and
+    /// `unpropagate_subscriber` undeclares it.
+    #[cfg(not(windows))]
+    fn declare_subscriber_to_groups(
+        &self,
+        tables: &TablesData,
+        res: &Arc<Resource>,
+        info: &SubscriberInfo,
+        send_declare: &mut SendDeclare,
+    ) {
+        for mut group in self.multicast_groups(tables).cloned() {
+            let face_hat_mut = self.face_hat_mut(&mut group);
+            let (id, _) = face_hat_mut.local_subs.insert_simple_resource(
+                res.clone(),
+                *info,
+                || face_hat_mut.next_id.fetch_add(1, Ordering::SeqCst),
+                HashSet::from([INITIAL_INTEREST_ID]),
+            );
+
+            tracing::debug!(dst = %group);
+            send_declare(
+                &group.primitives,
+                RoutingContext::with_expr(
+                    Declare {
+                        interest_id: None,
+                        ext_qos: declare::ext::QoSType::DECLARE,
+                        ext_tstamp: None,
+                        ext_nodeid: declare::ext::NodeIdType::DEFAULT,
+                        body: DeclareBody::DeclareSubscriber(DeclareSubscriber {
+                            id,
+                            wire_expr: res.expr().to_string().into(),
+                        }),
+                    },
+                    res.expr().to_string(),
+                ),
+            );
+        }
+    }
+
     fn maybe_unpropagate_subscriber(
         &self,
         face: &mut Arc<FaceState>,
@@ -410,36 +452,20 @@ impl HatPubSubTrait for Hat {
         #[cfg(not(windows))]
         if !self.owns(ctx.src_face) {
             // HACK(regions): if we have a multicast group, we use it to propagate subscribers to upstream gateways.
-            for mut group in self.multicast_groups(ctx.tables).cloned() {
-                // Receivers index the subscribers of a multicast peer by id, so each resource needs
-                // its own id. The id is kept in the group's `local_subs`: declaring the same resource
-                // again re-uses it, and `unpropagate_subscriber` undeclares it.
-                let face_hat_mut = self.face_hat_mut(&mut group);
-                let (id, _) = face_hat_mut.local_subs.insert_simple_resource(
-                    res.clone(),
-                    other_info,
-                    || face_hat_mut.next_id.fetch_add(1, Ordering::SeqCst),
-                    HashSet::from([INITIAL_INTEREST_ID]),
-                );
+            self.declare_subscriber_to_groups(ctx.tables, &res, &other_info, ctx.send_declare);
+        }
+    }
 
-                tracing::debug!(dst = %group);
-                (ctx.send_declare)(
-                    &group.primitives,
-                    RoutingContext::with_expr(
-                        Declare {
-                            interest_id: None,
-                            ext_qos: declare::ext::QoSType::DECLARE,
-                            ext_tstamp: None,
-                            ext_nodeid: declare::ext::NodeIdType::DEFAULT,
-                            body: DeclareBody::DeclareSubscriber(DeclareSubscriber {
-                                id,
-                                wire_expr: res.expr().to_string().into(),
-                            }),
-                        },
-                        res.expr().to_string(),
-                    ),
-                );
-            }
+    #[cfg(not(windows))]
+    #[tracing::instrument(level = "debug", skip_all)]
+    fn redeclare_subscribers_to_groups(
+        &self,
+        tables: &TablesData,
+        subs: HashMap<Arc<Resource>, SubscriberInfo>,
+        send_declare: &mut SendDeclare,
+    ) {
+        for (res, info) in &subs {
+            self.declare_subscriber_to_groups(tables, res, info, send_declare);
         }
     }
 

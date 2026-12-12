@@ -175,6 +175,50 @@ async fn late_client_publishers_match_all_multicast_subscribers() {
     }
 }
 
+/// A peer that joins the group after the subscribers were declared must learn about them. The same
+/// holds for a peer that restarted, or that dropped the subscribers' node after a lease expiration.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn late_peer_learns_multicast_subscribers() {
+    zenoh::init_log_from_env_or("error");
+    let key_exprs = [
+        "test/multicast/late_peer/a",
+        "test/multicast/late_peer/b",
+        "test/multicast/late_peer/c",
+    ];
+    let group = SocketAddrV4::new(Ipv4Addr::new(224, 0, 0, 1), get_free_udp_port());
+    // Subscribers are declared again once per lease.
+    let lease = Duration::from_secs(2);
+    let config = || {
+        let mut config = peer_config(group);
+        config
+            .insert_json5("transport/link/tx/lease", &lease.as_millis().to_string())
+            .unwrap();
+        config
+    };
+
+    let peer02 = ztimeout!(zenoh::open(config())).unwrap();
+    let client02 = open_client(&peer02).await;
+    let mut subs = Vec::new();
+    for key_expr in key_exprs {
+        subs.push(ztimeout!(client02.declare_subscriber(key_expr)).unwrap());
+    }
+    tokio::time::sleep(PROPAGATION).await;
+
+    // Two rounds: a late peer, and the same peer restarted.
+    for _ in 0..2 {
+        let peer01 = ztimeout!(zenoh::open(config())).unwrap();
+        tokio::time::sleep(lease * 2 + PROPAGATION).await;
+        let client01 = open_client(&peer01).await;
+        assert_eq!(matching(&client01, key_exprs).await, [true, true, true]);
+        ztimeout!(client01.close()).unwrap();
+        ztimeout!(peer01.close()).unwrap();
+    }
+
+    for session in [client02, peer02] {
+        ztimeout!(session.close()).unwrap();
+    }
+}
+
 /// Declares one publisher per key expression and reports which of them have a matching subscriber.
 async fn matching<const N: usize>(client: &Session, key_exprs: [&'static str; N]) -> [bool; N] {
     let mut publishers = Vec::new();
