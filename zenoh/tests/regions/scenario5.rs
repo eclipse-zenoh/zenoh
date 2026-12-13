@@ -1765,6 +1765,13 @@ async fn test_regions_scenario5_order3_toksub() {
     });
 }
 
+// Await each connection in endpoint order when joining a populated region.
+// Otherwise a neighbor can relay a declaration before the direct link to
+// the gateway comes up, causing it to be registered twice.
+fn router_with_ordered_connections(zid: &str) -> Node {
+    Node::new(Router, zid).insert("connect/exit_on_failure", "true")
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn test_regions_scenario5_order4_putsub() {
     init_tracing_subscriber();
@@ -1818,10 +1825,10 @@ async fn test_regions_scenario5_order4_putsub() {
     let z9310 = ztimeout!(Node::new(Router, "54aa9310")
         .endpoints("tcp/0.0.0.0:0", &[loc!(z9300)])
         .open());
-    let z9320 = ztimeout!(Node::new(Router, "54aa9320")
+    let z9320 = ztimeout!(router_with_ordered_connections("54aa9320")
         .endpoints("tcp/0.0.0.0:0", &[loc!(z9300), loc!(z9310)])
         .open());
-    let z9330 = ztimeout!(Node::new(Router, "54aa9330")
+    let z9330 = ztimeout!(router_with_ordered_connections("54aa9330")
         .endpoints("tcp/0.0.0.0:0", &[loc!(z9300), loc!(z9310), loc!(z9320)])
         .open());
 
@@ -1936,10 +1943,10 @@ async fn test_regions_scenario5_order4_pubsub() {
     let z9310 = ztimeout!(Node::new(Router, "54ab9310")
         .endpoints("tcp/0.0.0.0:0", &[loc!(z9300)])
         .open());
-    let z9320 = ztimeout!(Node::new(Router, "54ab9320")
+    let z9320 = ztimeout!(router_with_ordered_connections("54ab9320")
         .endpoints("tcp/0.0.0.0:0", &[loc!(z9300), loc!(z9310)])
         .open());
-    let z9330 = ztimeout!(Node::new(Router, "54ab9330")
+    let z9330 = ztimeout!(router_with_ordered_connections("54ab9330")
         .endpoints("tcp/0.0.0.0:0", &[loc!(z9300), loc!(z9310), loc!(z9320)])
         .open());
 
@@ -2051,10 +2058,10 @@ async fn test_regions_scenario5_order4_getque() {
     let z9310 = ztimeout!(Node::new(Router, "54ac9310")
         .endpoints("tcp/0.0.0.0:0", &[loc!(z9300)])
         .open());
-    let z9320 = ztimeout!(Node::new(Router, "54ac9320")
+    let z9320 = ztimeout!(router_with_ordered_connections("54ac9320")
         .endpoints("tcp/0.0.0.0:0", &[loc!(z9300), loc!(z9310)])
         .open());
-    let z9330 = ztimeout!(Node::new(Router, "54ac9330")
+    let z9330 = ztimeout!(router_with_ordered_connections("54ac9330")
         .endpoints("tcp/0.0.0.0:0", &[loc!(z9300), loc!(z9310), loc!(z9320)])
         .open());
 
@@ -2157,10 +2164,10 @@ async fn test_regions_scenario5_order4_queque() {
     let z9310 = ztimeout!(Node::new(Router, "54ad9310")
         .endpoints("tcp/0.0.0.0:0", &[loc!(z9300)])
         .open());
-    let z9320 = ztimeout!(Node::new(Router, "54ad9320")
+    let z9320 = ztimeout!(router_with_ordered_connections("54ad9320")
         .endpoints("tcp/0.0.0.0:0", &[loc!(z9300), loc!(z9310)])
         .open());
-    let z9330 = ztimeout!(Node::new(Router, "54ad9330")
+    let z9330 = ztimeout!(router_with_ordered_connections("54ad9330")
         .endpoints("tcp/0.0.0.0:0", &[loc!(z9300), loc!(z9310), loc!(z9320)])
         .open());
 
