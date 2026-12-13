@@ -397,7 +397,16 @@ fn deserialize_slice<T: Deserialize>(
     deserializer: &mut ZDeserializer,
 ) -> Result<Box<[T]>, ZDeserializeError> {
     let len = <VarInt<usize>>::deserialize(deserializer)?.0;
-    let mut vec = Vec::with_capacity(len);
+    let mut vec = Vec::new();
+    if len > deserializer.0.remaining() {
+        // A length prefix alone must not determine the allocation. Some types
+        // (e.g. ()) consume no bytes, so decode these sequences incrementally.
+        for _ in 0..len {
+            vec.push(T::deserialize(deserializer)?);
+        }
+        return Ok(vec.into_boxed_slice());
+    }
+    vec.try_reserve_exact(len).map_err(|_| ZDeserializeError)?;
     let slice = T::deserialize_n_uninit(&mut vec.spare_capacity_mut()[..len], deserializer)?;
     let (slice_ptr, slice_len) = (slice.as_ptr(), slice.len());
     assert_eq!((slice_ptr, slice_len), (vec.as_ptr(), len));
@@ -645,6 +654,18 @@ mod tests {
         serialize_deserialize!(Vec<String>, vec);
         let payload = z_serialize(vec.as_slice());
         assert_eq!(vec, z_deserialize::<Vec<String>>(&payload).unwrap())
+    }
+
+    #[test]
+    fn oversized_sequence_length_is_rejected() {
+        let length_only = z_serialize(&VarInt(usize::MAX));
+        assert!(z_deserialize::<String>(&length_only).is_err());
+        assert!(z_deserialize::<Vec<String>>(&length_only).is_err());
+    }
+
+    #[test]
+    fn sequence_of_units_round_trips() {
+        serialize_deserialize!(Vec<()>, vec![(); 4]);
     }
 
     #[test]
