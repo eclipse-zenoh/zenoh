@@ -277,6 +277,7 @@ impl<'a> ZDeserializer<'a> {
         T::deserialize(self)
     }
 
+    #[zenoh_macros::pub_visibility_if_internal]
     fn sequence_len(&mut self) -> Result<usize, ZDeserializeError> {
         let VarInt(len) = self.deserialize::<VarInt<usize>>()?;
         // Every item consumes at least one byte. Reject impossible counts
