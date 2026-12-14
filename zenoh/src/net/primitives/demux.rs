@@ -25,7 +25,7 @@ use zenoh_protocol::{
 use zenoh_result::ZResult;
 use zenoh_transport::{unicast::TransportUnicast, TransportPeerEventHandler};
 
-use super::Primitives;
+use super::{Mux, Primitives};
 use crate::net::routing::{
     dispatcher::face::Face,
     gateway::{InterceptorCacheValueType, Resource},
@@ -53,6 +53,14 @@ impl DeMux {
             transport,
             interceptor,
             zid,
+        }
+    }
+
+    /// Schedules the messages that the router held for the face while the transport
+    /// was being established. See [`Mux::new_deferred`].
+    pub(crate) fn flush(&self) {
+        if let Some(mux) = self.face.state.primitives.as_any().downcast_ref::<Mux>() {
+            mux.flush();
         }
     }
 }

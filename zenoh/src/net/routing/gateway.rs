@@ -261,6 +261,10 @@ impl Gateway {
         Arc::new(face)
     }
 
+    /// Creates the face of a new transport.
+    ///
+    /// The messages sent to the face, starting with the declarations of the session, are
+    /// held until the caller calls [`DeMux::flush`]: scheduling them may block.
     pub fn new_transport_unicast(
         &self,
         transport: TransportUnicast,
@@ -277,7 +281,11 @@ impl Gateway {
         let this_zid = tables.data.zid;
 
         let ingress = Arc::new(ArcSwapOption::new(InterceptorsChain::empty().into()));
-        let mux = Arc::new(Mux::new(transport.clone(), InterceptorsChain::empty()));
+        // The messages sent to the new face are held until `DeMux::flush()`
+        let mux = Arc::new(Mux::new_deferred(
+            transport.clone(),
+            InterceptorsChain::empty(),
+        ));
 
         #[cfg(feature = "stats")]
         let stats = transport.get_stats().ok();

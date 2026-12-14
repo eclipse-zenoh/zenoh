@@ -923,6 +923,7 @@ impl Harness {
             .gateway
             .new_transport_unicast(mock_transport, cfg.region, cfg.remote_bound)
             .unwrap();
+        demux.flush();
 
         let face = Arc::new(demux.face.clone());
         MockFace {

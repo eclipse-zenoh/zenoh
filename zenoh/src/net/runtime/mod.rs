@@ -1146,14 +1146,24 @@ impl TransportEventHandler for RuntimeTransportEventHandler {
                     bail!("Client runtimes only accept one north-bound transport");
                 }
 
+                let main_handler = runtime
+                    .state
+                    .router
+                    .new_transport_unicast(transport, region, remote_bound)
+                    .unwrap();
+                // The router holds the declarations for the new face. Scheduling them
+                // blocks once they exceed what the transport can buffer, and this thread
+                // is a runtime worker that the transport needs to make progress: it
+                // drives the I/O of the link, which does not read until this returns.
+                ZRuntime::Net.spawn_blocking({
+                    let main_handler = main_handler.clone();
+                    move || main_handler.flush()
+                });
+
                 Ok(Arc::new(RuntimeSession {
                     runtime: runtime.clone(),
                     endpoints: std::sync::RwLock::new(HashSet::new()),
-                    main_handler: runtime
-                        .state
-                        .router
-                        .new_transport_unicast(transport, region, remote_bound)
-                        .unwrap(),
+                    main_handler,
                     slave_handlers,
                 }))
             }
