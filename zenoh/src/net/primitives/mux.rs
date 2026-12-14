@@ -17,7 +17,7 @@ use std::{
     collections::VecDeque,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex, OnceLock,
+        Arc, Condvar, Mutex, OnceLock,
     },
 };
 
@@ -43,15 +43,17 @@ pub struct Mux {
     pub handler: TransportUnicast,
     pub(crate) interceptor: ArcSwapOption<InterceptorsChain>,
     pub(crate) face: OnceLock<WeakFace>,
-    /// Whether outgoing messages are held in `pending` instead of being scheduled.
+    /// Whether the messages of the face are still deferred. See [`Mux::new_deferred`].
     deferred: AtomicBool,
     /// Messages held while `deferred`, in the order they were sent.
     /// `None` once they have all been handed to the transport.
     pending: Mutex<Option<VecDeque<NetworkMessage>>>,
+    /// Notified when `pending` becomes `None`.
+    flushed: Condvar,
 }
 
 impl Mux {
-    /// Creates a [`Mux`] that holds outgoing messages until [`Mux::flush`] is called.
+    /// Creates a [`Mux`] that defers outgoing messages until [`Mux::flush`] is called.
     ///
     /// When a transport is established, the router sends the declarations of the whole
     /// session to the new face from the thread that establishes the transport, part of them
@@ -61,8 +63,20 @@ impl Mux {
     /// not read until that thread returns, so the transport can no longer make progress
     /// and neither can the publications that wait for the routing tables.
     ///
-    /// Holding the messages lets the router return without blocking. The caller then
-    /// schedules them with [`Mux::flush`], away from the async runtime workers.
+    /// Deferring lets the router return without blocking. The caller then schedules the
+    /// held messages with [`Mux::flush`], away from the async runtime workers. Until then:
+    ///
+    /// - Declarations, interests and responses are held in order, whatever their priority
+    ///   and congestion control. Their sender cannot wait: it may be the task that reads
+    ///   the link of this face, and two peers that stop reading while they flush stall each
+    ///   other. Their number is bounded by the routing state and by the requests of the
+    ///   peer.
+    /// - Data and requests follow their congestion control: the sender waits for the flush
+    ///   if they are not droppable, and they are dropped otherwise. They are never sent to
+    ///   the face they come from, so the link keeps reading while a sender waits.
+    ///
+    /// Later messages may refer to key expressions declared by held ones, so nothing goes
+    /// to the transport before the held messages.
     pub(crate) fn new_deferred(handler: TransportUnicast, interceptor: InterceptorsChain) -> Mux {
         Mux {
             handler,
@@ -70,6 +84,7 @@ impl Mux {
             interceptor: ArcSwapOption::new(interceptor.into()),
             deferred: AtomicBool::new(true),
             pending: Mutex::new(Some(VecDeque::new())),
+            flushed: Condvar::new(),
         }
     }
 
@@ -83,18 +98,30 @@ impl Mux {
                 let mut pending = zlock!(self.pending);
                 match pending.as_mut() {
                     Some(messages) if !messages.is_empty() => std::mem::take(messages),
-                    _ => {
-                        *pending = None;
-                        self.deferred.store(false, Ordering::Release);
-                        return;
-                    }
+                    _ => break,
                 }
             };
             for mut msg in messages {
-                // Scheduling fails fast once the transport is closed.
-                let _ = self.handler.schedule(msg.as_mut());
+                if self.handler.schedule(msg.as_mut()).is_err() {
+                    tracing::debug!("Transport closed while flushing the deferred messages");
+                    return self.discard_deferred();
+                }
             }
         }
+        self.discard_deferred();
+    }
+
+    /// Stops deferring and drops the messages that are still held.
+    pub(crate) fn discard_deferred(&self) {
+        *zlock!(self.pending) = None;
+        self.deferred.store(false, Ordering::Release);
+        self.flushed.notify_all();
+    }
+
+    /// Whether `msg` would be dropped instead of being sent because the face is deferred.
+    #[inline(always)]
+    fn drops_deferred(&self, msg: &NetworkMessageMut) -> bool {
+        self.deferred.load(Ordering::Acquire) && msg.is_droppable()
     }
 
     #[inline(always)]
@@ -108,23 +135,26 @@ impl Mux {
     #[cold]
     fn transmit_deferred(&self, msg: NetworkMessageMut) -> bool {
         let mut pending = zlock!(self.pending);
-        match pending.as_mut() {
-            // Messages must keep their order: later ones may refer to the key expressions
-            // declared by the ones still held. They all wait behind the declarations,
-            // whatever their priority.
-            Some(messages) => {
-                // The face is congested until the held messages are scheduled.
-                if msg.is_droppable() {
-                    return false;
-                }
-                messages.push_back(msg.to_owned());
-                true
+        if matches!(
+            msg.body,
+            NetworkBodyMut::Push(_) | NetworkBodyMut::Request(_)
+        ) {
+            // The face is congested until the held messages are scheduled.
+            if pending.is_some() && msg.is_droppable() {
+                return false;
             }
-            None => {
-                drop(pending);
-                self.handler.schedule(msg).unwrap_or(false)
+            while pending.is_some() {
+                pending = self
+                    .flushed
+                    .wait(pending)
+                    .expect("waiting on `Mux::flushed` should not fail");
             }
+        } else if let Some(messages) = pending.as_mut() {
+            messages.push_back(msg.to_owned());
+            return true;
         }
+        drop(pending);
+        self.handler.schedule(msg).unwrap_or(false)
     }
 
     #[inline(always)]
@@ -266,7 +296,9 @@ impl EPrimitives for Mux {
             body: NetworkBodyMut::Request(msg),
             reliability: Reliability::Reliable,
         };
-        if self.can_schedule(&mut msg) {
+        // A request dropped while the face is deferred is answered like a rejected one,
+        // so that the querier does not wait for its timeout.
+        if self.can_schedule(&mut msg) && !self.drops_deferred(&msg) {
             self.transmit(msg)
         } else {
             match self.face.get().and_then(|f| f.upgrade()) {
@@ -491,5 +523,107 @@ impl EPrimitives for McastMux {
 
     fn as_any(&self) -> &dyn std::any::Any {
         self
+    }
+}
+
+#[cfg(all(test, feature = "test"))]
+mod tests {
+    use std::{
+        sync::{mpsc, Arc, Mutex},
+        thread,
+        time::Duration,
+    };
+
+    use zenoh_protocol::{
+        core::{CongestionControl, Priority, Reliability, WhatAmI, ZenohIdProto},
+        network::{
+            push::ext::QoSType, Declare, NetworkBody, NetworkBodyMut, NetworkMessage,
+            NetworkMessageMut, Push, ResponseFinal,
+        },
+    };
+    use zenoh_transport::unicast::test_helpers::mock_transport_unicast;
+
+    use super::Mux;
+    use crate::net::routing::interceptor::InterceptorsChain;
+
+    fn qos(congestion_control: CongestionControl) -> QoSType {
+        QoSType::new(Priority::DEFAULT, congestion_control, false)
+    }
+
+    fn push(congestion_control: CongestionControl) -> Push {
+        let mut push = Push::rand();
+        push.ext_qos = qos(congestion_control);
+        push
+    }
+
+    fn kind(msg: &NetworkMessage) -> &'static str {
+        match msg.body {
+            NetworkBody::Declare(_) => "declare",
+            NetworkBody::Push(_) => "push",
+            NetworkBody::ResponseFinal(_) => "response_final",
+            _ => "other",
+        }
+    }
+
+    #[test]
+    fn deferred_mux_holds_control_and_applies_congestion_control_to_data() {
+        let scheduled = Arc::new(Mutex::new(Vec::new()));
+        let (transport, _inner) = mock_transport_unicast(
+            ZenohIdProto::default(),
+            WhatAmI::Peer,
+            Arc::new({
+                let scheduled = scheduled.clone();
+                move |msg| scheduled.lock().unwrap().push(kind(&msg))
+            }),
+        );
+        let mux = Arc::new(Mux::new_deferred(transport, InterceptorsChain::empty()));
+
+        // Control messages are held, even when they are droppable
+        assert!(mux.transmit(NetworkMessageMut {
+            body: NetworkBodyMut::Declare(&mut Declare::rand()),
+            reliability: Reliability::Reliable,
+        }));
+        let mut response_final = ResponseFinal::rand();
+        response_final.ext_qos = qos(CongestionControl::Drop);
+        assert!(mux.transmit(NetworkMessageMut {
+            body: NetworkBodyMut::ResponseFinal(&mut response_final),
+            reliability: Reliability::Reliable,
+        }));
+
+        // Droppable data is dropped
+        assert!(!mux.transmit(NetworkMessageMut {
+            body: NetworkBodyMut::Push(&mut push(CongestionControl::Drop)),
+            reliability: Reliability::Reliable,
+        }));
+
+        // Non droppable data waits for the flush
+        let (done_tx, done_rx) = mpsc::channel();
+        let sender = thread::spawn({
+            let mux = mux.clone();
+            move || {
+                let sent = mux.transmit(NetworkMessageMut {
+                    body: NetworkBodyMut::Push(&mut push(CongestionControl::Block)),
+                    reliability: Reliability::Reliable,
+                });
+                done_tx.send(sent).unwrap();
+            }
+        });
+        assert!(done_rx.recv_timeout(Duration::from_millis(200)).is_err());
+        assert!(scheduled.lock().unwrap().is_empty());
+
+        mux.flush();
+        assert!(done_rx.recv_timeout(Duration::from_secs(10)).unwrap());
+        sender.join().unwrap();
+        assert_eq!(
+            *scheduled.lock().unwrap(),
+            ["declare", "response_final", "push"]
+        );
+
+        // Once flushed, messages go straight to the transport
+        assert!(mux.transmit(NetworkMessageMut {
+            body: NetworkBodyMut::Push(&mut push(CongestionControl::Drop)),
+            reliability: Reliability::Reliable,
+        }));
+        assert_eq!(scheduled.lock().unwrap().len(), 4);
     }
 }

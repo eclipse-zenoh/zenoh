@@ -59,8 +59,9 @@ impl DeMux {
     /// Schedules the messages that the router held for the face while the transport
     /// was being established. See [`Mux::new_deferred`].
     pub(crate) fn flush(&self) {
-        if let Some(mux) = self.face.state.primitives.as_any().downcast_ref::<Mux>() {
-            mux.flush();
+        match self.face.state.primitives.as_any().downcast_ref::<Mux>() {
+            Some(mux) => mux.flush(),
+            None => tracing::error!("{} has no multiplexer to flush", self.face.state),
         }
     }
 }

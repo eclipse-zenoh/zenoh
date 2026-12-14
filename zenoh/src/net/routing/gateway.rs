@@ -343,11 +343,15 @@ impl Gateway {
             src_face: &mut face.state,
             send_declare: &mut |p, m| declares.push((p.clone(), m)),
         };
-        owner_hat.new_transport_unicast_face(
+        if let Err(e) = owner_hat.new_transport_unicast_face(
             ctx,
             &transport,
             other_hats.map(|hat| &**hat as &dyn HatTrait),
-        )?;
+        ) {
+            // Nobody will flush the face
+            mux.discard_deferred();
+            return Err(e);
+        }
         drop(wtables);
         drop(ctrl_lock);
         for (p, m) in declares {
