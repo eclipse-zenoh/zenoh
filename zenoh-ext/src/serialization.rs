@@ -41,6 +41,14 @@ fn default_serialize_n<T: Serialize>(slice: &[T], serializer: &mut ZSerializer) 
 
 /// Serialization implementation.
 ///
+/// Each value must encode to at least one byte. The empty tuple `()` has no
+/// encoding, so it cannot be serialized, even as a sequence element.
+///
+/// ```compile_fail,E0277
+/// use zenoh_ext::z_serialize;
+/// z_serialize(&[(); 4]);
+/// ```
+///
 /// See [Zenoh serialization format RFC][1].
 ///
 /// [1]: https://github.com/eclipse-zenoh/roadmap/blob/main/rfcs/ALL/Serialization.md
@@ -85,6 +93,15 @@ fn default_deserialize_n_uninit<'a, T: Deserialize>(
 }
 
 /// Deserialization implementation.
+///
+/// Decoding a value must consume at least one byte. This lets decoders
+/// reject impossible sequence lengths before allocating or iterating.
+///
+/// ```compile_fail,E0277
+/// use zenoh_ext::{z_deserialize, z_serialize};
+/// let bytes = z_serialize(&4u8);
+/// let _ = z_deserialize::<Vec<()>>(&bytes);
+/// ```
 ///
 /// See [Zenoh serialization format RFC][1].
 ///
@@ -260,6 +277,17 @@ impl<'a> ZDeserializer<'a> {
         T::deserialize(self)
     }
 
+    #[zenoh_macros::pub_visibility_if_internal]
+    fn sequence_len(&mut self) -> Result<usize, ZDeserializeError> {
+        let VarInt(len) = self.deserialize::<VarInt<usize>>()?;
+        // Every item consumes at least one byte. Reject impossible counts
+        // before allocating storage or exposing the count to an iterator.
+        if len > self.0.remaining() {
+            return Err(ZDeserializeError);
+        }
+        Ok(len)
+    }
+
     /// Deserialize an iterator into a [`ZDeserializer`].
     ///
     /// Sequence deserialized with this method may have been serialized with [`ZSerializer::serialize_iter`].
@@ -269,7 +297,7 @@ impl<'a> ZDeserializer<'a> {
     pub fn deserialize_iter<'b, T: Deserialize>(
         &'b mut self,
     ) -> Result<ZReadIter<'a, 'b, T>, ZDeserializeError> {
-        let len = <VarInt<usize>>::deserialize(self)?.0;
+        let len = self.sequence_len()?;
         Ok(ZReadIter {
             deserializer: self,
             len,
@@ -396,8 +424,9 @@ fn serialize_slice<T: Serialize>(slice: &[T], serializer: &mut ZSerializer) {
 fn deserialize_slice<T: Deserialize>(
     deserializer: &mut ZDeserializer,
 ) -> Result<Box<[T]>, ZDeserializeError> {
-    let len = <VarInt<usize>>::deserialize(deserializer)?.0;
-    let mut vec = Vec::with_capacity(len);
+    let len = deserializer.sequence_len()?;
+    let mut vec = Vec::new();
+    vec.try_reserve_exact(len).map_err(|_| ZDeserializeError)?;
     let slice = T::deserialize_n_uninit(&mut vec.spare_capacity_mut()[..len], deserializer)?;
     let (slice_ptr, slice_len) = (slice.as_ptr(), slice.len());
     assert_eq!((slice_ptr, slice_len), (vec.as_ptr(), len));
@@ -441,7 +470,7 @@ impl<T: Serialize> Serialize for Vec<T> {
 }
 impl<T: Deserialize, const N: usize> Deserialize for [T; N] {
     fn deserialize(deserializer: &mut ZDeserializer) -> Result<Self, ZDeserializeError> {
-        if <VarInt<usize>>::deserialize(deserializer)?.0 != N {
+        if deserializer.sequence_len()? != N {
             return Err(ZDeserializeError);
         }
         let mut array = std::array::from_fn(|_| MaybeUninit::uninit());
@@ -529,14 +558,14 @@ macro_rules! impl_tuple {
     (@$($ty:ident/$i:tt),*;) => {
         impl_tuple!(@@$($ty/$i),*);
     };
-    (@@$($ty:ident/$i:tt),* $(,)?) => {
-        #[allow(unused)]
+    // Skip the empty tuple, which would encode to zero bytes.
+    (@@) => {};
+    (@@$($ty:ident/$i:tt),+ $(,)?) => {
         impl<$($ty: Serialize),*> Serialize for ($($ty,)*) {
             fn serialize(&self, serializer: &mut ZSerializer) {
                 $(self.$i.serialize(serializer);)*
             }
         }
-        #[allow(unused)]
         impl<$($ty: Deserialize),*> Deserialize for ($($ty,)*) {
             fn deserialize(deserializer: &mut ZDeserializer) -> Result<Self, ZDeserializeError> {
                 Ok(($($ty::deserialize(deserializer)?,)*))
@@ -648,6 +677,47 @@ mod tests {
     }
 
     #[test]
+    fn oversized_sequence_length_is_rejected() {
+        let length_only = z_serialize(&VarInt(usize::MAX));
+        assert!(z_deserialize::<String>(&length_only).is_err());
+        assert!(z_deserialize::<Vec<String>>(&length_only).is_err());
+    }
+
+    #[test]
+    fn impossible_count_is_rejected_before_reading_elements() {
+        // Two items were declared, but only one byte follows the count.
+        let bytes = ZBytes::from([2u8, 0]);
+        let mut de = ZDeserializer::new(&bytes);
+        assert!(de.deserialize::<Vec<String>>().is_err());
+        assert_eq!(de.deserialize::<u8>().unwrap(), 0);
+
+        let mut de = ZDeserializer::new(&bytes);
+        assert!(de.deserialize::<[String; 2]>().is_err());
+        assert_eq!(de.deserialize::<u8>().unwrap(), 0);
+    }
+
+    #[test]
+    fn impossible_count_is_rejected_before_iteration() {
+        let bytes = ZBytes::from([2u8, 0]);
+        let mut de = ZDeserializer::new(&bytes);
+        assert!(de.deserialize_iter::<u8>().is_err());
+        assert_eq!(de.deserialize::<u8>().unwrap(), 0);
+    }
+
+    #[test]
+    fn empty_values_have_a_length_prefix() {
+        serialize_deserialize!(Vec<u8>, vec![]);
+        // An empty array occupies no memory but still encodes its length.
+        serialize_deserialize!(Vec<[u8; 0]>, vec![[], []]);
+
+        // The item count may equal the number of remaining bytes.
+        let strings = vec![String::new(), String::new()];
+        let bytes = z_serialize(&strings);
+        assert_eq!(bytes.to_bytes().as_ref(), &[2, 0, 0]);
+        assert_eq!(z_deserialize::<Vec<String>>(&bytes).unwrap(), strings);
+    }
+
+    #[test]
     fn string_serialization() {
         let s = "serialization".to_string();
         serialize_deserialize!(String, s);
@@ -657,6 +727,7 @@ mod tests {
 
     #[test]
     fn tuple_serialization() {
+        serialize_deserialize!((u8,), (42,));
         serialize_deserialize!(
             (VarInt<usize>, f32, String),
             (VarInt(42), 42.0f32, "42".to_string())
