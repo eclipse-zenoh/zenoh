@@ -110,7 +110,8 @@ impl Mux {
         let mut pending = zlock!(self.pending);
         match pending.as_mut() {
             // Messages must keep their order: later ones may refer to the key expressions
-            // declared by the ones still held.
+            // declared by the ones still held. They all wait behind the declarations,
+            // whatever their priority.
             Some(messages) => {
                 // The face is congested until the held messages are scheduled.
                 if msg.is_droppable() {

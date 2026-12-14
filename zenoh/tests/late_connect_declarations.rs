@@ -11,9 +11,14 @@
 // Contributors:
 //   ZettaScale Zenoh Team, <zenoh@zettascale.tech>
 //
+#![cfg(feature = "internal")]
+
 use std::{net::TcpListener, time::Duration};
 
-use zenoh::{config::WhatAmI, handlers::FifoChannel, liveliness::LivelinessToken, Config, Session};
+use zenoh::{
+    config::WhatAmI, handlers::FifoChannel, internal::runtime::RuntimeBuilder,
+    liveliness::LivelinessToken, Config, Session,
+};
 
 const TOKENS: usize = 2000;
 const KEY_PADDING: usize = 256;
@@ -79,35 +84,33 @@ async fn late_connect(listener_declares: bool) {
     // Small socket buffers make the test independent of the system defaults.
     let endpoint = format!("tcp/127.0.0.1:{port}#so_sndbuf=65536;so_rcvbuf=65536");
 
-    // Nobody listens yet: the connector retries in the background, late enough for
-    // both peers to have declared their tokens.
+    // The runtimes are started, and so connected, only after the declarations.
     let mut config = peer_config();
     config
         .insert_json5("connect/endpoints", &format!("[\"{endpoint}\"]"))
         .unwrap();
-    config.insert_json5("connect/timeout_ms", "-1").unwrap();
-    config
-        .insert_json5("connect/exit_on_failure", "false")
+    let mut connector_runtime = RuntimeBuilder::new(config).build().await.unwrap();
+    let connector = zenoh::session::init(connector_runtime.clone().into())
+        .await
         .unwrap();
-    config
-        .insert_json5(
-            "connect/retry",
-            "{ period_init_ms: 3000, period_max_ms: 3000, period_increase_factor: 1 }",
-        )
-        .unwrap();
-    let connector = zenoh::open(config).await.unwrap();
     let connector_tokens = declare_tokens(&connector, "test/late_connect/connector").await;
 
     let mut config = peer_config();
     config
         .insert_json5("listen/endpoints", &format!("[\"{endpoint}\"]"))
         .unwrap();
-    let listener = zenoh::open(config).await.unwrap();
+    let mut listener_runtime = RuntimeBuilder::new(config).build().await.unwrap();
+    let listener = zenoh::session::init(listener_runtime.clone().into())
+        .await
+        .unwrap();
     let listener_tokens = if listener_declares {
         declare_tokens(&listener, "test/late_connect/listener").await
     } else {
         vec![]
     };
+
+    listener_runtime.start().await.unwrap();
+    connector_runtime.start().await.unwrap();
 
     expect_tokens(&listener, "test/late_connect/connector").await;
     if listener_declares {
