@@ -70,7 +70,7 @@ impl Mux {
     ///   and congestion control. Their sender cannot wait: it may be the task that reads
     ///   the link of this face, and two peers that stop reading while they flush stall each
     ///   other. Their number is bounded by the routing state and by the requests of the
-    ///   peer.
+    ///   peer, but the size of the responses is not.
     /// - Data and requests follow their congestion control: the sender waits for the flush
     ///   if they are not droppable, and they are dropped otherwise. They are never sent to
     ///   the face they come from, so the link keeps reading while a sender waits.

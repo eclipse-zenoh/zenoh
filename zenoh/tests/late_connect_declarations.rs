@@ -13,7 +13,7 @@
 //
 #![cfg(feature = "internal")]
 
-use std::{net::TcpListener, time::Duration};
+use std::time::Duration;
 
 use zenoh::{
     config::WhatAmI, handlers::FifoChannel, internal::runtime::RuntimeBuilder,
@@ -104,28 +104,14 @@ async fn expect_delivery(from: &Session, to: &Session, key: &str) {
 async fn late_connect(listener_declares: bool) {
     zenoh_util::init_log_from_env_or("error");
 
-    let port = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    // The connector is started, and so connected, only after the declarations.
     // Small socket buffers make the test independent of the system defaults.
-    let endpoint = format!("tcp/127.0.0.1:{port}#so_sndbuf=65536;so_rcvbuf=65536");
-
-    // The runtimes are started, and so connected, only after the declarations.
     let mut config = peer_config();
     config
-        .insert_json5("connect/endpoints", &format!("[\"{endpoint}\"]"))
-        .unwrap();
-    let mut connector_runtime = RuntimeBuilder::new(config).build().await.unwrap();
-    let connector = zenoh::session::init(connector_runtime.clone().into())
-        .await
-        .unwrap();
-    let connector_tokens = declare_tokens(&connector, "test/late_connect/connector").await;
-
-    let mut config = peer_config();
-    config
-        .insert_json5("listen/endpoints", &format!("[\"{endpoint}\"]"))
+        .insert_json5(
+            "listen/endpoints",
+            "[\"tcp/127.0.0.1:0#so_sndbuf=65536;so_rcvbuf=65536\"]",
+        )
         .unwrap();
     let mut listener_runtime = RuntimeBuilder::new(config).build().await.unwrap();
     let listener = zenoh::session::init(listener_runtime.clone().into())
@@ -136,8 +122,21 @@ async fn late_connect(listener_declares: bool) {
     } else {
         vec![]
     };
-
     listener_runtime.start().await.unwrap();
+    let locator = listener_runtime.get_locators().pop().unwrap();
+
+    let mut config = peer_config();
+    config
+        .insert_json5(
+            "connect/endpoints",
+            &format!("[\"{locator}#so_sndbuf=65536;so_rcvbuf=65536\"]"),
+        )
+        .unwrap();
+    let mut connector_runtime = RuntimeBuilder::new(config).build().await.unwrap();
+    let connector = zenoh::session::init(connector_runtime.clone().into())
+        .await
+        .unwrap();
+    let connector_tokens = declare_tokens(&connector, "test/late_connect/connector").await;
     connector_runtime.start().await.unwrap();
 
     expect_tokens(&listener, "test/late_connect/connector").await;
