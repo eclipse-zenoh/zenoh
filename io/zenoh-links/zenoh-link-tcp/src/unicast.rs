@@ -50,6 +50,24 @@ pub struct LinkUnicastTcp {
 
 unsafe impl Sync for LinkUnicastTcp {}
 
+/// Registers `stream` with the I/O driver of the TX runtime.
+///
+/// A socket is driven by the runtime it is created in: the Net runtime for an outgoing
+/// connection, the Acceptor runtime for an incoming one. Those runtimes have a single
+/// worker by default, and that worker also runs code that blocks: it sends the
+/// declarations of the session to a new transport, and it runs tasks that publish and
+/// therefore wait for the routing tables. While it is blocked nobody delivers the
+/// readiness events of the socket, so the TX task of the link never learns that the
+/// socket is writable again, and whoever holds the routing tables while pushing to
+/// that link is stuck until `wait_before_close` expires.
+///
+/// The workers of the TX runtime only run TX tasks, which never block.
+fn drive_with_tx_runtime(stream: TcpStream) -> std::io::Result<TcpStream> {
+    let stream = stream.into_std()?;
+    let _guard = zenoh_runtime::ZRuntime::TX.enter();
+    TcpStream::from_std(stream)
+}
+
 impl LinkUnicastTcp {
     fn new(socket: TcpStream, src_addr: SocketAddr, dst_addr: SocketAddr) -> LinkUnicastTcp {
         // Set the TCP nodelay option
@@ -277,6 +295,9 @@ impl LinkManagerUnicastTrait for LinkManagerUnicastTcp {
             .await
             .map_err(|e| zerror!("Can not create a new TCP link bound to {}: {}", endpoint, e))?;
 
+        let stream = drive_with_tx_runtime(stream)
+            .map_err(|e| zerror!("Can not create a new TCP link bound to {}: {}", endpoint, e))?;
+
         let link = Arc::new(LinkUnicastTcp::new(stream, src_addr, dst_addr));
         Ok(LinkUnicast::from(link as Arc<dyn LinkUnicastTrait>))
     }
@@ -409,6 +430,13 @@ async fn accept_task(
                         };
 
                         tracing::debug!("Accepted TCP connection on {:?}: {:?}", src_addr, dst_addr);
+                        let stream = match drive_with_tx_runtime(stream) {
+                            Ok(stream) => stream,
+                            Err(e) => {
+                                tracing::debug!("Can not accept TCP connection: {}", e);
+                                continue;
+                            }
+                        };
                         // Create the new link object
                         let link: Arc<dyn LinkUnicastTrait> = Arc::new(LinkUnicastTcp::new(stream, src_addr, dst_addr));
 
