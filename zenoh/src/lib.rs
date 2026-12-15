@@ -160,6 +160,12 @@
 //!
 //!   Enable authentication support, credentials are configurable in the [`Config`]
 //!
+//! * `aws_lc_rs`
+//!
+//!   Use the `aws-lc-rs` rustls crypto provider instead of `ring` for TLS and QUIC links, e.g. to use
+//!   ML-DSA certificates. rustls allows a single crypto provider per process: if the application installs
+//!   one before Zenoh opens its first TLS or QUIC link, Zenoh uses that provider instead
+//!
 //! * `internal`
 //!
 //!   Enable some internal APIs, usually necessary to expose some internal functionalities to other language bindings. These APIs are not supposed
@@ -255,6 +261,7 @@ pub const FEATURES: &str = zenoh_util::concat_enabled_features!(
     features = [
         "auth_pubkey",
         "auth_usrpwd",
+        "aws_lc_rs",
         "shared-memory",
         "stats",
         "transport_multilink",
