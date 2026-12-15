@@ -41,7 +41,7 @@ use zenoh::{
     },
     qos::{CongestionControl, Priority, Reliability},
     sample::{FragInfo, Locality, Sample, SourceInfo},
-    session::EntityGlobalId,
+    session::{EntityGlobalId, SessionClosedError},
     Resolvable, Resolve, Result as ZResult, Session, Wait, KE_ADV_PREFIX, KE_EMPTY,
 };
 use zenoh_macros::ke;
@@ -261,9 +261,9 @@ impl<'a, 'b, 'c> AdvancedPublisherBuilder<'a, 'b, 'c> {
     /// limit; receivers reject publications exceeding it. More than `u32::MAX`
     /// fragments causes a publication error.
     ///
-    /// Once a fragmented publication is prepared, the publisher attempts to send
-    /// every fragment and discards individual send errors. Preparation errors, including
-    /// fragment-count overflow, are still returned to the caller.
+    /// If a fragment fails to publish, [`AdvancedPublisher::put`] stops sending
+    /// fragments and returns the error. A closed session returns
+    /// [`SessionClosedError`] regardless of payload size.
     ///
     /// NOTE: to filter fragmented publications on ordinary subscribers, use the Sample's frag_info API
     /// to discard samples with fragmentation metadata.
@@ -919,6 +919,9 @@ impl<'a> AdvancedPublisherPutBuilder<'a> {
         payload_len: usize,
         size: usize,
     ) -> ZResult<()> {
+        if publisher.publisher.session().is_closed() {
+            return Err(SessionClosedError.into());
+        }
         // NOTE: this consumes a sequence number even if the
         // publication is refused, leaving a gap that subscribers will
         // account for.
@@ -958,16 +961,17 @@ impl<'a> AdvancedPublisherPutBuilder<'a> {
             samples.extend(builders().map(|builder| Sample::from(&builder)));
             cache.cache_fragments(samples);
         }
-        Self::send_fragments(builders());
-        Ok(())
+        Self::send_fragments(builders())
     }
 
-    fn send_fragments(builders: impl IntoIterator<Item = impl Wait<To = ZResult<()>>>) {
-        // Attempt every fragment and discard individual send errors. Preparation
-        // errors still propagate before anything is cached or sent.
+    fn send_fragments(
+        builders: impl IntoIterator<Item = impl Wait<To = ZResult<()>>>,
+    ) -> ZResult<()> {
+        // PUT only fails on session closure. Revisit fail-fast if transient errors are introduced.
         for builder in builders {
-            let _ = builder.wait();
+            builder.wait()?;
         }
+        Ok(())
     }
 }
 
@@ -1051,6 +1055,7 @@ mod tests {
         bytes::ZBytes,
         query::{ConsolidationMode, ReplyKeyExpr},
         sample::{Sample, SampleKind},
+        session::SessionClosedError,
         time::Timestamp,
         Config, Resolvable, Result as ZResult, Wait,
     };
@@ -1264,38 +1269,68 @@ mod tests {
     impl Wait for FailingFragment<'_> {
         fn wait(self) -> Self::To {
             self.attempts.borrow_mut().push(self.index);
-            Err(zenoh::internal::zerror!("simulated fragment send failure").into())
+            if self.index == 0 {
+                Ok(())
+            } else {
+                Err(SessionClosedError.into())
+            }
         }
     }
 
     #[test]
-    fn fragment_send_failures_do_not_stop_later_attempts() {
+    fn fragment_sends_stop_on_session_closure() {
         let attempts = RefCell::new(Vec::new());
-        super::AdvancedPublisherPutBuilder::send_fragments((0..3).map(|index| FailingFragment {
+        let fragments = (0..3).map(|index| FailingFragment {
             index,
             attempts: &attempts,
-        }));
-        assert_eq!(*attempts.borrow(), [0, 1, 2]);
+        });
+        let err = super::AdvancedPublisherPutBuilder::send_fragments(fragments).unwrap_err();
+        assert!(err.is::<SessionClosedError>());
+        assert_eq!(*attempts.borrow(), [0, 1]);
     }
 
     #[test]
-    fn fragmented_publication_discards_send_errors() {
+    fn put_reports_session_closure_regardless_of_payload_size() {
         let mut config = Config::default();
         config.scouting.multicast.set_enabled(Some(false)).unwrap();
         config.listen.endpoints.set(vec![]).unwrap();
         let session = zenoh::open(config).wait().unwrap();
+        let key = "test/advanced_publisher/send_errors";
         let publisher = session
-            .declare_publisher("test/advanced_publisher/send_errors")
+            .declare_publisher(key)
             .sample_miss_detection(MissDetectionConfig::default())
             .fragmentation(2)
             .wait()
             .unwrap();
-        session.close().wait().unwrap();
 
-        // Each fragment's underlying publication fails on the closed session,
-        // but the fragmented publication still succeeds after attempting them.
-        publisher.put("abcdef").wait().unwrap();
-        assert!(publisher.put("ab").wait().is_err());
+        // Close during synchronous delivery of fragment zero, after the initial session check.
+        let _subscriber = session
+            .declare_subscriber(key)
+            .callback({
+                let session = session.downgrade();
+                move |_| session.close().wait().unwrap()
+            })
+            .wait()
+            .unwrap();
+        let err = publisher.put("abcdef").wait().unwrap_err();
+        assert!(err.is::<SessionClosedError>());
+
+        for payload in ["a", "ab", "abc"] {
+            let err = publisher.put(payload).wait().unwrap_err();
+            assert!(err.is::<SessionClosedError>());
+        }
         assert!(publisher.delete().wait().is_err());
+
+        #[cfg(target_pointer_width = "64")]
+        {
+            // Reuse one buffer to exceed u32::MAX fragments without allocating 8 GiB.
+            let chunk = ZBytes::from(vec![0; 1024 * 1024]);
+            let mut writer = ZBytes::writer();
+            for _ in 0..8192 {
+                writer.append(chunk.clone());
+            }
+            let err = publisher.put(writer.finish()).wait().unwrap_err();
+            assert!(err.is::<SessionClosedError>());
+        }
     }
 }
