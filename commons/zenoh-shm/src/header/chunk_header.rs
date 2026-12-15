@@ -14,7 +14,7 @@
 
 use std::{
     num::NonZeroUsize,
-    sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
+    sync::atomic::{AtomicU32, AtomicU8, AtomicUsize, Ordering},
 };
 
 use crate::api::provider::chunk::ChunkDescriptor;
@@ -28,7 +28,10 @@ pub struct ChunkHeaderType {
     We need to bench and select reasonable integer sizes here once we have an implementation to bench
     */
     pub refcount: AtomicU32,
-    pub watchdog_invalidated: AtomicBool,
+    /// Uses `AtomicU8` instead of `AtomicBool` so loading from peer-writable
+    /// shared memory cannot cause bit-validity UB if a byte other than 0 or 1
+    /// is written. Preserves the 1-byte layout of `AtomicBool`.
+    pub watchdog_invalidated: AtomicU8,
     pub generation: AtomicU32,
 
     /// Protocol identifier for particular SHM implementation
@@ -46,6 +49,15 @@ unsafe impl Send for ChunkHeaderType {}
 unsafe impl Sync for ChunkHeaderType {}
 
 impl ChunkHeaderType {
+    pub fn is_watchdog_invalidated(&self, ordering: Ordering) -> bool {
+        self.watchdog_invalidated.load(ordering) != 0
+    }
+
+    pub fn set_watchdog_invalidated(&self, invalidated: bool, ordering: Ordering) {
+        self.watchdog_invalidated
+            .store(u8::from(invalidated), ordering);
+    }
+
     pub fn len(&self) -> NonZeroUsize {
         // SAFETY: this is safe because Write access to self.len is available only from set_data_descriptor
         unsafe { NonZeroUsize::new_unchecked(self.len.load(Ordering::Relaxed)) }
@@ -63,5 +75,47 @@ impl ChunkHeaderType {
             self.chunk.load(Ordering::Relaxed),
             self.len(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+
+    use super::ChunkHeaderType;
+
+    #[test]
+    fn watchdog_invalidated_layout_matches_atomic_bool() {
+        assert_eq!(
+            std::mem::size_of::<AtomicU8>(),
+            std::mem::size_of::<AtomicBool>()
+        );
+        assert_eq!(
+            std::mem::align_of::<AtomicU8>(),
+            std::mem::align_of::<AtomicBool>()
+        );
+    }
+
+    #[test]
+    fn watchdog_invalidated_handles_arbitrary_bytes_safely() {
+        // SAFETY: ChunkHeaderType consists solely of integer atomics for which
+        // all-zeroes is a valid bit pattern.
+        let header: ChunkHeaderType = unsafe { std::mem::zeroed() };
+        assert!(!header.is_watchdog_invalidated(Ordering::SeqCst));
+
+        header.set_watchdog_invalidated(true, Ordering::SeqCst);
+        assert_eq!(header.watchdog_invalidated.load(Ordering::SeqCst), 1);
+        assert!(header.is_watchdog_invalidated(Ordering::SeqCst));
+
+        header.set_watchdog_invalidated(false, Ordering::SeqCst);
+        assert_eq!(header.watchdog_invalidated.load(Ordering::SeqCst), 0);
+        assert!(!header.is_watchdog_invalidated(Ordering::SeqCst));
+
+        // Simulate a peer writing a non-0/1 byte into shared memory.
+        header.watchdog_invalidated.store(2, Ordering::SeqCst);
+        assert!(header.is_watchdog_invalidated(Ordering::SeqCst));
+
+        header.watchdog_invalidated.store(u8::MAX, Ordering::SeqCst);
+        assert!(header.is_watchdog_invalidated(Ordering::SeqCst));
     }
 }

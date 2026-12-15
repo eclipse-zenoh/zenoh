@@ -113,13 +113,13 @@ fn metadata_check_memory_fn(parallel_tasks: usize, iterations: usize) {
             allocated.refcount.store(rc, Relaxed);
             assert_eq!(rc, linked.refcount.load(Relaxed));
 
-            let watchdog_inv = rng.gen();
-            allocated.watchdog_invalidated.store(watchdog_inv, Relaxed);
-            assert_eq!(watchdog_inv, linked.watchdog_invalidated.load(Relaxed));
+            let watchdog_inv: bool = rng.gen();
+            allocated.set_watchdog_invalidated(watchdog_inv, Relaxed);
+            assert_eq!(watchdog_inv, linked.is_watchdog_invalidated(Relaxed));
 
             assert_eq!(gen, linked.generation.load(Relaxed));
             assert_eq!(rc, linked.refcount.load(Relaxed));
-            assert_eq!(watchdog_inv, linked.watchdog_invalidated.load(Relaxed));
+            assert_eq!(watchdog_inv, linked.is_watchdog_invalidated(Relaxed));
         }
         Ok(())
     };
@@ -203,8 +203,7 @@ fn watchdog_validated_fn(
             std::thread::sleep(VALIDATION_PERIOD);
             if allocated
                 .header()
-                .watchdog_invalidated
-                .load(std::sync::atomic::Ordering::SeqCst)
+                .is_watchdog_invalidated(std::sync::atomic::Ordering::SeqCst)
             {
                 error!("Invalid watchdog, iteration {i}");
                 return Err(ZAllocError::Other);
@@ -222,8 +221,7 @@ fn watchdog_validated_fn(
         std::thread::sleep(VALIDATION_PERIOD * 3 + CONFIRMATION_PERIOD);
         assert!(allocated
             .header()
-            .watchdog_invalidated
-            .load(std::sync::atomic::Ordering::SeqCst));
+            .is_watchdog_invalidated(std::sync::atomic::Ordering::SeqCst));
 
         Ok(())
     }
@@ -258,8 +256,7 @@ fn watchdog_validated_invalid_without_confirmator_fn(
         std::thread::sleep(VALIDATION_PERIOD * 2 + CONFIRMATION_PERIOD);
         assert!(allocated
             .header()
-            .watchdog_invalidated
-            .load(std::sync::atomic::Ordering::SeqCst));
+            .is_watchdog_invalidated(std::sync::atomic::Ordering::SeqCst));
 
         Ok(())
     }
@@ -303,8 +300,7 @@ fn watchdog_validated_additional_confirmation_fn(
         std::thread::sleep(VALIDATION_PERIOD * 10);
         assert!(!allocated
             .header()
-            .watchdog_invalidated
-            .load(std::sync::atomic::Ordering::SeqCst));
+            .is_watchdog_invalidated(std::sync::atomic::Ordering::SeqCst));
 
         // Worst-case timings:
         // validation:       |___________|___________|___________|___________|
@@ -318,8 +314,7 @@ fn watchdog_validated_additional_confirmation_fn(
         // check that invalidation event happened!
         assert!(allocated
             .header()
-            .watchdog_invalidated
-            .load(std::sync::atomic::Ordering::SeqCst));
+            .is_watchdog_invalidated(std::sync::atomic::Ordering::SeqCst));
 
         Ok(())
     }
@@ -353,8 +348,7 @@ fn watchdog_validated_overloaded_system_fn(
         std::thread::sleep(VALIDATION_PERIOD * 10);
         assert!(!allocated
             .header()
-            .watchdog_invalidated
-            .load(std::sync::atomic::Ordering::SeqCst));
+            .is_watchdog_invalidated(std::sync::atomic::Ordering::SeqCst));
 
         // Worst-case timings:
         // validation:       |___________|___________|___________|___________|
@@ -368,8 +362,7 @@ fn watchdog_validated_overloaded_system_fn(
         // check that invalidation event happened!
         assert!(allocated
             .header()
-            .watchdog_invalidated
-            .load(std::sync::atomic::Ordering::SeqCst));
+            .is_watchdog_invalidated(std::sync::atomic::Ordering::SeqCst));
 
         Ok(())
     }

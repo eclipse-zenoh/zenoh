@@ -108,8 +108,7 @@ impl WatchdogValidator {
                         if old_val == 0 {
                             watchdog
                                 .header()
-                                .watchdog_invalidated
-                                .store(true, std::sync::atomic::Ordering::Relaxed);
+                                .set_watchdog_invalidated(true, std::sync::atomic::Ordering::Relaxed);
                             return false;
                         }
                         true

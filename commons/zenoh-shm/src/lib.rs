@@ -208,7 +208,7 @@ impl ShmBufInner {
     fn is_valid(&self) -> bool {
         let header = self.metadata.owned.header();
 
-        !header.watchdog_invalidated.load(Ordering::SeqCst)
+        !header.is_watchdog_invalidated(Ordering::SeqCst)
             && header.generation.load(Ordering::SeqCst) == self.info.generation
     }
 
