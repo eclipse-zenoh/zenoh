@@ -77,7 +77,7 @@ use zenoh_transport::{
 
 use self::orchestrator::StartConditions;
 use super::{
-    primitives::{DeMux, EPrimitives, Primitives},
+    primitives::{DeMux, DeferredFlush, EPrimitives, Primitives},
     routing::{
         self,
         gateway::Gateway,
@@ -1156,8 +1156,8 @@ impl TransportEventHandler for RuntimeTransportEventHandler {
                 // is a runtime worker that the transport needs to make progress: it
                 // drives the I/O of the link, which does not read until this returns.
                 ZRuntime::Net.spawn_blocking({
-                    let main_handler = main_handler.clone();
-                    move || main_handler.flush()
+                    let flush = DeferredFlush(main_handler.clone());
+                    move || flush.run()
                 });
 
                 Ok(Arc::new(RuntimeSession {

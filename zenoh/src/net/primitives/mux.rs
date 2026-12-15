@@ -98,7 +98,12 @@ impl Mux {
                 let mut pending = zlock!(self.pending);
                 match pending.as_mut() {
                     Some(messages) if !messages.is_empty() => std::mem::take(messages),
-                    _ => break,
+                    _ => {
+                        // Stop holding under the same lock that found nothing held, or
+                        // a message held in between would be lost.
+                        *pending = None;
+                        break;
+                    }
                 }
             };
             for mut msg in messages {
@@ -108,7 +113,8 @@ impl Mux {
                 }
             }
         }
-        self.discard_deferred();
+        self.deferred.store(false, Ordering::Release);
+        self.flushed.notify_all();
     }
 
     /// Stops deferring and drops the messages that are still held.

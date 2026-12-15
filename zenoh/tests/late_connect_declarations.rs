@@ -17,7 +17,7 @@ use std::{net::TcpListener, time::Duration};
 
 use zenoh::{
     config::WhatAmI, handlers::FifoChannel, internal::runtime::RuntimeBuilder,
-    liveliness::LivelinessToken, Config, Session,
+    liveliness::LivelinessToken, qos::CongestionControl, Config, Session,
 };
 
 const TOKENS: usize = 2000;
@@ -71,6 +71,34 @@ async fn expect_tokens(session: &Session, prefix: &str) {
     sub.undeclare().await.unwrap();
 }
 
+/// Publishes from one session until the other one receives it: the subscriber takes
+/// some time to be known by the publishing side.
+async fn expect_delivery(from: &Session, to: &Session, key: &str) {
+    let sub = to.declare_subscriber(key).await.unwrap();
+    let delivered = tokio::time::timeout(TIMEOUT, async {
+        loop {
+            from.put(key, "probe")
+                .congestion_control(CongestionControl::Block)
+                .await
+                .unwrap();
+            if let Ok(sample) =
+                tokio::time::timeout(Duration::from_millis(100), sub.recv_async()).await
+            {
+                sample.unwrap();
+                break;
+            }
+        }
+    })
+    .await;
+    assert!(
+        delivered.is_ok(),
+        "{} could not publish to {} after the initial declarations",
+        from.zid(),
+        to.zid()
+    );
+    sub.undeclare().await.unwrap();
+}
+
 /// Connects two peers once the declarations are in place and checks that they reach
 /// the other side. The initial declarations exceed what the socket buffers can hold.
 async fn late_connect(listener_declares: bool) {
@@ -117,13 +145,9 @@ async fn late_connect(listener_declares: bool) {
         expect_tokens(&connector, "test/late_connect/listener").await;
     }
 
-    // Both peers must still be able to publish.
-    for session in [&connector, &listener] {
-        tokio::time::timeout(TIMEOUT, session.put("test/late_connect/probe", "probe"))
-            .await
-            .expect("put blocked after the initial declarations")
-            .unwrap();
-    }
+    // Both peers must still be able to publish to each other.
+    expect_delivery(&connector, &listener, "test/late_connect/probe/listener").await;
+    expect_delivery(&listener, &connector, "test/late_connect/probe/connector").await;
 
     drop(connector_tokens);
     drop(listener_tokens);

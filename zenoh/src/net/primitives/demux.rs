@@ -59,10 +59,14 @@ impl DeMux {
     /// Schedules the messages that the router held for the face while the transport
     /// was being established. See [`Mux::new_deferred`].
     pub(crate) fn flush(&self) {
-        match self.face.state.primitives.as_any().downcast_ref::<Mux>() {
+        match self.mux() {
             Some(mux) => mux.flush(),
             None => tracing::error!("{} has no multiplexer to flush", self.face.state),
         }
+    }
+
+    fn mux(&self) -> Option<&Mux> {
+        self.face.state.primitives.as_any().downcast_ref::<Mux>()
     }
 }
 
@@ -243,5 +247,25 @@ impl TransportPeerEventHandler for DeMux {
 
     fn as_any(&self) -> &dyn Any {
         self
+    }
+}
+
+/// The flush of the deferred messages of a new face, see [`Mux::new_deferred`].
+///
+/// Dropping it stops deferring, so that no sender waits for a flush that panicked or
+/// that never ran.
+pub(crate) struct DeferredFlush(pub(crate) Arc<DeMux>);
+
+impl DeferredFlush {
+    pub(crate) fn run(self) {
+        self.0.flush();
+    }
+}
+
+impl Drop for DeferredFlush {
+    fn drop(&mut self) {
+        if let Some(mux) = self.0.mux() {
+            mux.discard_deferred();
+        }
     }
 }
