@@ -172,7 +172,13 @@ pub(crate) fn _scout(
     if !ifaces.is_empty() {
         let sockets = ifaces
             .into_iter()
-            .filter_map(|iface| Runtime::bind_ucast_port(iface, multicast_ttl).ok())
+            .filter_map(|iface| {
+                if addr.is_ipv4() == iface.is_ipv4() {
+                    Runtime::bind_ucast_port(iface, multicast_ttl).ok()
+                } else {
+                    None
+                }
+            })
             .collect::<Vec<_>>();
         if !sockets.is_empty() {
             let cancellation_token = TerminatableTask::create_cancellation_token();

@@ -71,24 +71,22 @@ unsafe fn get_adapters_addresses(af_spec: i32) -> ZResult<Vec<u8>> {
 
     Ok(buffer)
 }
-pub fn get_interface(name: &str) -> ZResult<Option<IpAddr>> {
+pub fn get_interface(name: &str) -> ZResult<Vec<IpAddr>> {
     #[cfg(unix)]
     {
         for iface in IFACES.iter() {
             if iface.name == name {
+                let ifaddr: Vec<_> = iface.ips.iter().map(|ip| ip.ip()).collect();
+                return Ok(ifaddr);
+            } else {
                 for ifaddr in &iface.ips {
-                    if ifaddr.is_ipv4() {
-                        return Ok(Some(ifaddr.ip()));
+                    if ifaddr.ip().to_string() == name {
+                        return Ok(vec![ifaddr.ip()]);
                     }
                 }
             }
-            for ifaddr in &iface.ips {
-                if ifaddr.ip().to_string() == name {
-                    return Ok(Some(ifaddr.ip()));
-                }
-            }
         }
-        Ok(None)
+        Ok(Vec::new())
     }
 
     #[cfg(windows)]
@@ -141,14 +139,12 @@ pub fn get_multicast_interfaces() -> Vec<IpAddr> {
             .iter()
             .filter_map(|iface| {
                 if iface.is_up() && iface.is_running() && iface.is_multicast() {
-                    for ipaddr in &iface.ips {
-                        if ipaddr.is_ipv4() {
-                            return Some(ipaddr.ip());
-                        }
-                    }
+                    let ipaddrs = iface.ips.iter().map(|ipaddr| ipaddr.ip());
+                    return Some(ipaddrs);
                 }
                 None
             })
+            .flatten()
             .collect()
     }
     #[cfg(windows)]

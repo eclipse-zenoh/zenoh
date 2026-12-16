@@ -202,7 +202,10 @@ impl Runtime {
 
         if scouting {
             if listen || peers.is_empty() {
-                let ifaces = Runtime::get_interfaces(&ifaces);
+                let ifaces: Vec<_> = Runtime::get_interfaces(&ifaces)
+                    .into_iter()
+                    .filter(|ip| ip.is_ipv4() == addr.is_ipv4())
+                    .collect();
                 let mcast_socket = if listen {
                     Some(Runtime::bind_mcast_port(&addr, &ifaces, multicast_ttl).await?)
                 } else {
@@ -333,7 +336,11 @@ impl Runtime {
             let config = &config_guard;
             unwrap_or_default!(config.scouting().multicast().ttl())
         };
-        let ifaces = Runtime::get_interfaces(&ifaces);
+        let ifaces: Vec<_> = Runtime::get_interfaces(&ifaces)
+            .into_iter()
+            .filter(|ip| ip.is_ipv4() == addr.is_ipv4())
+            .collect();
+
         let mcast_socket = Runtime::bind_mcast_port(&addr, &ifaces, multicast_ttl).await?;
         if !ifaces.is_empty() {
             let sockets: Vec<ScoutSocket> = ifaces
@@ -735,21 +742,16 @@ impl Runtime {
             names
                 .split(',')
                 .filter_map(|name| match name.trim().parse::<IpAddr>() {
-                    Ok(addr) => Some(addr),
+                    Ok(addr) => Some(vec![addr]),
                     Err(_) => match zenoh_util::net::get_interface(name.trim()) {
-                        Ok(opt_addr) => match opt_addr {
-                            Some(addr) => Some(addr),
-                            None => {
-                                tracing::error!("Unable to find interface {}", name);
-                                None
-                            }
-                        },
+                        Ok(addrs) => Some(addrs),
                         Err(err) => {
                             tracing::error!("Unable to find interface {}: {}", name, err);
                             None
                         }
                     },
                 })
+                .flatten()
                 .collect()
         }
     }
