@@ -238,30 +238,33 @@ impl Face {
                     return;
                 }
 
-                for dst in rtables.hats.regions() {
-                    let qabls =
-                        get_query_route(&rtables, src_face, &expr, msg.ext_nodeid.node_id, &dst);
+                let qabls = rtables
+                    .hats
+                    .regions()
+                    .map(|dst| {
+                        get_query_route(&rtables, src_face, &expr, msg.ext_nodeid.node_id, &dst)
+                    })
+                    .collect::<Vec<_>>();
 
-                    let filter = {
-                        let src_zid = rtables.hats[src_face.region]
-                            .remote_node_id_to_zid(src_face, msg.ext_nodeid.node_id);
-                        let tables = &rtables;
+                let filter = {
+                    let src_zid = rtables.hats[src_face.region]
+                        .remote_node_id_to_zid(src_face, msg.ext_nodeid.node_id);
+                    let tables = &rtables;
 
-                        move |q: &QueryTargetQabl| {
-                            InterRegionFilter {
-                                src: &src_face.region,
-                                dst: &q.region,
-                                src_zid: src_zid.as_ref(),
-                                fwd_zid: Some(&self.state.zid),
-                                dst_zid: Some(&q.dir.dst_face.zid),
-                            }
-                            .resolve(tables)
-                                && tables.egress_filter(src_face, &q.dir.dst_face)
+                    move |q: &QueryTargetQabl| {
+                        InterRegionFilter {
+                            src: &src_face.region,
+                            dst: &q.region,
+                            src_zid: src_zid.as_ref(),
+                            fwd_zid: Some(&self.state.zid),
+                            dst_zid: Some(&q.dir.dst_face.zid),
                         }
-                    };
+                        .resolve(tables)
+                            && tables.egress_filter(src_face, &q.dir.dst_face)
+                    }
+                };
 
-                    self.compute_final_route(msg.ext_target, &mut builder, &query, &qabls, filter);
-                }
+                self.compute_final_route(msg.ext_target, &mut builder, &query, &qabls, filter);
 
                 // NOTE: it's important to drop the `Arc<Query>` object immediately otherwise
                 // a ResponseFinal from a local queryable won't finalize the query,
@@ -371,12 +374,13 @@ impl Face {
         target: QueryTarget,
         route: &mut RouteBuilder<QueryDirection>,
         query: &Arc<Query>,
-        qabls: &Arc<QueryTargetQablSet>,
+        region_qabls: &[Arc<QueryTargetQablSet>],
         filter: impl Fn(&QueryTargetQabl) -> bool,
     ) {
+        let all_qabls = || region_qabls.iter().flat_map(|set| set.iter());
         match target {
             QueryTarget::All => {
-                for qabl in qabls.iter().filter(|q| filter(q)) {
+                for qabl in all_qabls().filter(|q| filter(q)) {
                     route.insert(qabl.dir.dst_face.id, || {
                         let mut dir = qabl.dir.clone();
                         let rid = insert_pending_query(&mut dir.dst_face, query.clone());
@@ -386,9 +390,8 @@ impl Face {
                 }
             }
             QueryTarget::AllComplete => {
-                for qabl in qabls
-                    .iter()
-                    .filter(|q| q.info.is_none_or(|info| info.complete) && filter(q))
+                for qabl in
+                    all_qabls().filter(|q| q.info.is_none_or(|info| info.complete) && filter(q))
                 {
                     route.insert(qabl.dir.dst_face.id, || {
                         let mut dir = qabl.dir.clone();
@@ -399,9 +402,13 @@ impl Face {
                 }
             }
             QueryTarget::BestMatching => {
-                if let Some(qabl) = qabls
-                    .iter()
-                    .find(|q| q.info.is_some_and(|info| info.complete) && filter(q))
+                // NOTE: the best complete queryable must be chosen across all regions, not per
+                // region: a hat cannot see queryables of other regions (e.g. the router hat does
+                // not see local ones). `min_by_key` keeps the first minimum, so ties go to the
+                // earlier region.
+                if let Some(qabl) = all_qabls()
+                    .filter(|q| q.info.is_some_and(|info| info.complete) && filter(q))
+                    .min_by_key(|q| q.info.map_or(u16::MAX, |info| info.distance))
                 {
                     route.insert(qabl.dir.dst_face.id, || {
                         let mut dir = qabl.dir.clone();
@@ -410,7 +417,7 @@ impl Face {
                         QueryDirection { dir, rid }
                     });
                 } else {
-                    self.compute_final_route(QueryTarget::All, route, query, qabls, filter)
+                    self.compute_final_route(QueryTarget::All, route, query, region_qabls, filter)
                 }
             }
         }
