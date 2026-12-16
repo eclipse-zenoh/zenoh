@@ -2235,6 +2235,119 @@ fn test_complete_queryable_failover() {
     assert_eq!(r0_r2.a2b.recorder().requests().len(), 1);
 }
 
+/// Router r0 has a local session queryable and a client; router r1 has a complete queryable.
+/// The client queries r0. Returns the number of requests received by r0's local session and
+/// sent from r0 to r1.
+fn query_local_vs_remote_router(local_complete: bool, target: QueryTarget) -> (usize, usize) {
+    try_init_tracing_subscriber();
+
+    let client_region = Region::default_south(WhatAmI::Client);
+    let r0 = HarnessBuilder::new()
+        .mode(WhatAmI::Router)
+        .subregions([Region::Local, client_region])
+        .start_runtime(true)
+        .build();
+    let r1 = HarnessBuilder::new()
+        .mode(WhatAmI::Router)
+        .subregions([Region::Local])
+        .start_runtime(true)
+        .build();
+
+    let mut r0_r1 = Connection {
+        a: &r0,
+        a2b: FaceDef::default().mode(WhatAmI::Router),
+        b: &r1,
+        b2a: FaceDef::default().mode(WhatAmI::Router),
+    }
+    .establish();
+    let mut bi_fwd = || {
+        EstablishedConnection::bi_fwd_many_unbounded([&mut r0_r1]);
+        assert!(r0_r1.is_bi_complete());
+    };
+    bi_fwd();
+
+    let s0 = r0.new_session();
+    let s1 = r1.new_session();
+    let client = r0.new_face(
+        FaceDef::default()
+            .mode(WhatAmI::Client)
+            .region(client_region),
+    );
+
+    let ke = "k";
+    s0.declare_queryable(
+        None,
+        1,
+        ke,
+        QueryableInfoType {
+            complete: local_complete,
+            distance: 0,
+        },
+    );
+    s1.declare_queryable(
+        None,
+        1,
+        ke,
+        QueryableInfoType {
+            complete: true,
+            distance: 0,
+        },
+    );
+    bi_fwd();
+
+    client.face.send_request(&mut Request {
+        id: 1,
+        wire_expr: ke.into(),
+        ext_qos: QoSType::DEFAULT,
+        ext_tstamp: None,
+        ext_nodeid: NodeIdType::DEFAULT,
+        ext_target: target,
+        ext_budget: None,
+        ext_timeout: None,
+        ext_ts_stack: None,
+        payload: RequestBody::Query(Query::default()),
+    });
+    bi_fwd();
+
+    (
+        s0.recorder().requests().len(),
+        r0_r1.a2b.recorder().requests().len(),
+    )
+}
+
+/// A BestMatching query must be answered by a local complete queryable alone and must not be
+/// forwarded to another router that also has a complete queryable.
+#[test]
+fn test_best_matching_prefers_local_complete_queryable() {
+    assert_eq!(
+        query_local_vs_remote_router(true, QueryTarget::BestMatching),
+        (1, 0)
+    );
+}
+
+/// A BestMatching query selects a single complete queryable across all regions: an incomplete
+/// local queryable is not queried when a remote router has a complete one.
+#[test]
+fn test_best_matching_skips_incomplete_local_queryable() {
+    assert_eq!(
+        query_local_vs_remote_router(false, QueryTarget::BestMatching),
+        (0, 1)
+    );
+}
+
+#[test]
+fn test_all_queries_local_and_remote_queryables() {
+    assert_eq!(query_local_vs_remote_router(true, QueryTarget::All), (1, 1));
+}
+
+#[test]
+fn test_all_complete_queries_local_and_remote_queryables() {
+    assert_eq!(
+        query_local_vs_remote_router(true, QueryTarget::AllComplete),
+        (1, 1)
+    );
+}
+
 #[test_case::test_matrix([WhatAmI::Client, WhatAmI::Peer])]
 fn test_routing_after_publisher_undeclaration(mode: WhatAmI) {
     const SUBSCRIBER_ID: u32 = 1;
