@@ -376,6 +376,10 @@ pub struct Resource {
     pub(crate) suffix: usize,
     pub(crate) nonwild_prefix: Option<Arc<Resource>>,
     pub(crate) children: SingleOrBoxHashSet<Child>,
+    /// Suffixes of the `children` that can match a chunk other than their own: those with a
+    /// wildcard, and `/`. It allows [`Resource::get_matches`] to look up the children that may
+    /// intersect a chunk without wildcards instead of visiting all of them.
+    pub(crate) wild_children: Vec<String>,
     pub(crate) ctx: Option<Box<ResourceContext>>,
     pub(crate) face_ctxs: IntHashMap<FaceId, Arc<FaceContext>>,
 }
@@ -459,6 +463,7 @@ impl Resource {
             suffix: parent.expr.len(),
             nonwild_prefix,
             children: SingleOrBoxHashSet::new(),
+            wild_children: Vec::new(),
             ctx: context.map(Box::new),
             face_ctxs: IntHashMap::new(),
         }
@@ -526,6 +531,7 @@ impl Resource {
             suffix: 0,
             nonwild_prefix: None,
             children: SingleOrBoxHashSet::new(),
+            wild_children: Vec::new(),
             ctx: None,
             face_ctxs: IntHashMap::new(),
         })
@@ -554,7 +560,11 @@ impl Resource {
                 }
                 mutres.nonwild_prefix.take();
                 {
-                    get_mut_unchecked(parent).children.remove(res.suffix());
+                    let parent = get_mut_unchecked(parent);
+                    parent.children.remove(res.suffix());
+                    if Self::is_wild_chunk(res.suffix()) {
+                        parent.wild_children.retain(|s| s != res.suffix());
+                    }
                 }
                 Resource::clean(parent);
             }
@@ -566,6 +576,7 @@ impl Resource {
         for mut c in r.children.drain() {
             Self::close(&mut c);
         }
+        r.wild_children.clear();
         r.parent.take();
         r.nonwild_prefix.take();
         r.ctx.take();
@@ -603,9 +614,11 @@ impl Resource {
                 if rest.is_empty() {
                     tracing::debug!("Register resource {}", new.expr());
                 }
-                get_mut_unchecked(&mut from)
-                    .children
-                    .insert(Child(new.clone()));
+                let parent = get_mut_unchecked(&mut from);
+                if Self::is_wild_chunk(chunk) {
+                    parent.wild_children.push(chunk.to_string());
+                }
+                parent.children.insert(Child(new.clone()));
                 from = new;
             };
             suffix = rest;
@@ -615,6 +628,12 @@ impl Resource {
             .map_ref(|d| HatResourceContext::new(d.new_resource()));
         Resource::upgrade_resource(&mut from, hat);
         from
+    }
+
+    /// Whether a child with this suffix can match a chunk other than its own.
+    #[inline]
+    fn is_wild_chunk(suffix: &str) -> bool {
+        suffix.contains('*') || suffix == "/"
     }
 
     #[inline]
@@ -813,13 +832,47 @@ impl Resource {
                 visit(node, &mut nodes);
             }
         }
+        /// Queues the children of `from` that may intersect the first chunk of `suffix`, which
+        /// is written as their suffixes are: with its leading slash, except below the root.
+        fn push_children<'a>(
+            nodes: &mut VecDeque<(&'a keyexpr, &'a Arc<Resource>)>,
+            key_expr: &'a keyexpr,
+            from: &'a Arc<Resource>,
+            suffix: &str,
+        ) {
+            // A chunk without wildcards only intersects itself and the wild chunks. When `from`
+            // has other children (there may be one per key), look these up rather than visit
+            // them all.
+            if from.children.len() > from.wild_children.len() + 1 {
+                let chunk = Resource::split_first_chunk(suffix).map_or(suffix, |(chunk, _)| chunk);
+                if !chunk.contains('*') {
+                    let exact = from.children.get(chunk);
+                    let wild = from
+                        .wild_children
+                        .iter()
+                        .filter_map(|suffix| from.children.get(suffix.as_str()));
+                    nodes.extend(
+                        exact
+                            .into_iter()
+                            .chain(wild)
+                            .map(|child| (key_expr, &child.0)),
+                    );
+                    return;
+                }
+            }
+            nodes.extend(from.children.iter().map(|child| (key_expr, &child.0)));
+        }
         fn get_matches_from(
             key_expr: &keyexpr,
             from: &Arc<Resource>,
             matches: &mut Vec<Weak<Resource>>,
         ) {
             visit_nodes((key_expr, from), |(key_expr, from), nodes| {
-                if from.parent.is_none() || from.suffix() == "/" {
+                if from.parent.is_none() {
+                    push_children(nodes, key_expr, from, key_expr);
+                    return;
+                }
+                if from.suffix() == "/" {
                     for child in from.children.iter() {
                         nodes.push_back((key_expr, child));
                     }
@@ -871,12 +924,14 @@ impl Resource {
                         {
                             matches.push(Arc::downgrade(from));
                         }
-                        for child in from.children.iter() {
-                            if (ke_chunk_is_wild && ke_chunk_intersects_suffix) || suffix_is_wild {
+                        if (ke_chunk_is_wild && ke_chunk_intersects_suffix) || suffix_is_wild {
+                            for child in from.children.iter() {
                                 nodes.push_back((key_expr, child));
-                            } else if ke_chunk_intersects_suffix {
-                                nodes.push_back((rest, child));
                             }
+                        } else if ke_chunk_intersects_suffix {
+                            // `rest` with its leading slash
+                            let suffix = &key_expr.as_str()[ke_chunk.len()..];
+                            push_children(nodes, rest, from, suffix);
                         }
                         if (suffix_is_wild && ke_chunk_intersects_suffix) || ke_chunk_is_wild {
                             nodes.push_back((rest, from));
