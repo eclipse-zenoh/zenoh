@@ -1,16 +1,60 @@
-use alloc::vec::Vec;
+use alloc::{sync::Arc, vec::Vec};
 
 use rustls::{
     client::{
         danger::{ServerCertVerified, ServerCertVerifier},
         verify_server_cert_signed_by_trust_anchor,
     },
-    crypto::{verify_tls12_signature, verify_tls13_signature},
+    crypto::{verify_tls12_signature, verify_tls13_signature, CryptoProvider},
     pki_types::{CertificateDer, ServerName, UnixTime},
     server::ParsedCertificate,
     RootCertStore,
 };
-use webpki::ALL_VERIFICATION_ALGS;
+
+/// Returns the rustls [`CryptoProvider`] selected at compile time.
+///
+/// This is `aws-lc-rs` when the `aws_lc_rs` feature is enabled, `ring` otherwise.
+pub fn default_crypto_provider() -> CryptoProvider {
+    #[cfg(feature = "aws_lc_rs")]
+    {
+        rustls::crypto::aws_lc_rs::default_provider()
+    }
+    #[cfg(not(feature = "aws_lc_rs"))]
+    {
+        rustls::crypto::ring::default_provider()
+    }
+}
+
+/// Installs [`default_crypto_provider`] as the process-wide rustls [`CryptoProvider`],
+/// unless one is already installed, and returns the installed provider.
+///
+/// rustls allows a single provider per process, and the first one installed wins. If the
+/// application (or another crate) installed a provider before Zenoh opened its first TLS or
+/// QUIC link, that provider is kept and returned, and a message is logged once: a warning when
+/// the `aws_lc_rs` feature is enabled, since the provider in use may then not be `aws-lc-rs`.
+/// Applications that need `aws-lc-rs` should install it themselves at startup.
+pub fn install_default_crypto_provider() -> Arc<CryptoProvider> {
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(|| {
+        if default_crypto_provider().install_default().is_err() {
+            #[cfg(feature = "aws_lc_rs")]
+            tracing::warn!(
+                "A rustls CryptoProvider was already installed by the application or another \
+                 crate; Zenoh will use it instead of aws-lc-rs. Install \
+                 `rustls::crypto::aws_lc_rs::default_provider()` at startup to make sure \
+                 aws-lc-rs is used."
+            );
+            #[cfg(not(feature = "aws_lc_rs"))]
+            tracing::debug!(
+                "A rustls CryptoProvider was already installed by the application or another \
+                 crate; Zenoh will use it."
+            );
+        }
+    });
+    CryptoProvider::get_default()
+        .expect("a default rustls CryptoProvider should be installed")
+        .clone()
+}
 
 pub mod config {
     pub const TLS_ROOT_CA_CERTIFICATE_FILE: &str = "root_ca_certificate_file";
@@ -68,7 +112,7 @@ impl ServerCertVerifier for WebPkiVerifierAnyServerName {
             &self.roots,
             intermediates,
             now,
-            ALL_VERIFICATION_ALGS,
+            self.provider.signature_verification_algorithms.all,
         )?;
         Ok(ServerCertVerified::assertion())
     }
@@ -83,7 +127,7 @@ impl ServerCertVerifier for WebPkiVerifierAnyServerName {
             message,
             cert,
             dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+            &self.provider.signature_verification_algorithms,
         )
     }
 
@@ -97,12 +141,12 @@ impl ServerCertVerifier for WebPkiVerifierAnyServerName {
             message,
             cert,
             dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+            &self.provider.signature_verification_algorithms,
         )
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider()
+        self.provider
             .signature_verification_algorithms
             .supported_schemes()
     }
@@ -110,9 +154,12 @@ impl ServerCertVerifier for WebPkiVerifierAnyServerName {
 
 /// `ServerCertVerifier` that verifies that the server is signed by a trusted root, but allows any serverName
 /// see the trait impl for more information.
+///
+/// Signatures are verified with the algorithms of the process-wide rustls [`CryptoProvider`].
 #[derive(Debug)]
 pub struct WebPkiVerifierAnyServerName {
     roots: RootCertStore,
+    provider: Arc<CryptoProvider>,
 }
 
 #[allow(unreachable_pub)]
@@ -120,8 +167,14 @@ impl WebPkiVerifierAnyServerName {
     /// Constructs a new `WebPkiVerifierAnyServerName`.
     ///
     /// `roots` is the set of trust anchors to trust for issuing server certs.
+    ///
+    /// The verifier uses the process-wide rustls [`CryptoProvider`], installing
+    /// [`default_crypto_provider`] first if none is installed yet.
     pub fn new(roots: RootCertStore) -> Self {
-        Self { roots }
+        Self {
+            roots,
+            provider: install_default_crypto_provider(),
+        }
     }
 }
 

@@ -269,6 +269,14 @@ zenoh_backend_traits = { version = "=1.10.2", path = "plugins/zenoh-backend-trai
 debug = true
 opt-level = 0
 
+# Unoptimized aws-lc (used by the `aws_lc_rs` feature) is slow enough to make QUIC tests that
+# transfer large messages time out.
+[profile.dev.package.aws-lc-rs]
+opt-level = 3
+
+[profile.dev.package.aws-lc-sys]
+opt-level = 3
+
 [profile.fast]
 debug = true
 debug-assertions = true

@@ -31,6 +31,8 @@ maintenance = { status = "actively-developed" }
 [features]
 auth_pubkey = ["zenoh-transport/auth_pubkey"]
 auth_usrpwd = ["zenoh-transport/auth_usrpwd"]
+# Use the aws-lc-rs rustls crypto provider instead of ring for TLS and QUIC links.
+aws_lc_rs = ["zenoh-transport/aws_lc_rs"]
 default = [
   "auth_pubkey",
   "auth_usrpwd",
