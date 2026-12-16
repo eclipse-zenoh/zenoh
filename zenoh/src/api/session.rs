@@ -165,9 +165,14 @@ pub(crate) struct SessionState {
     pub(crate) expr_id_counter: AtomicExprId,           // @TODO: manage rollover and uniqueness
     pub(crate) qid_counter: AtomicRequestId,
     pub(crate) local_resources: IntHashMap<ExprId, LocalResource>,
+    /// The ids of the `local_resources`, by name.
+    pub(crate) local_resource_ids: HashMap<Box<str>, ExprId>,
     pub(crate) remote_resources: IntHashMap<ExprId, Resource>,
     pub(crate) remote_subscribers: HashMap<SubscriberId, KeyExpr<'static>>,
     pub(crate) publishers: HashMap<Id, PublisherState>,
+    /// The remote id shared by the `publishers` declared on a same key expression, and how many
+    /// they are. Session-local and aggregated publishers are left out.
+    pub(crate) twin_publishers: HashMap<OwnedKeyExpr, (Id, usize)>,
     pub(crate) queriers: HashMap<Id, QuerierState>,
     pub(crate) remote_tokens: HashMap<TokenId, KeyExpr<'static>>,
     //pub(crate) publications: Vec<OwnedKeyExpr>,
@@ -198,9 +203,11 @@ impl SessionState {
             expr_id_counter: AtomicExprId::new(1), // Note: start at 1 because 0 is reserved for NO_RESOURCE
             qid_counter: AtomicRequestId::new(0),
             local_resources: IntHashMap::new(),
+            local_resource_ids: HashMap::new(),
             remote_resources: IntHashMap::new(),
             remote_subscribers: HashMap::new(),
             publishers: HashMap::new(),
+            twin_publishers: HashMap::new(),
             queriers: HashMap::new(),
             remote_tokens: HashMap::new(),
             //publications: Vec::new(),
@@ -1497,14 +1504,11 @@ impl Session {
             trace!("declare_prefix({:?})", prefix);
             let mut state = zwrite!(self.0.state);
             let primitives = state.primitives()?;
-            match state
-                .local_resources
-                .iter_mut()
-                .find(|(_expr_id, res)| res.resource.name() == prefix)
-            {
+            let expr_id = state.local_resource_ids.get(prefix).copied();
+            match expr_id.and_then(|id| Some((id, state.local_resources.get_mut(&id)?))) {
                 Some((expr_id, res)) if force || res.declared => {
                     res.count += 1;
-                    Ok(Some(*expr_id))
+                    Ok(Some(expr_id))
                 }
                 Some(_) => Ok(None),
                 None => {
@@ -1522,6 +1526,7 @@ impl Session {
                             }
                         }
                     }
+                    state.local_resource_ids.insert(prefix.into(), expr_id);
                     state.local_resources.insert(
                         expr_id,
                         LocalResource {
@@ -1562,7 +1567,9 @@ impl Session {
         if let Some(entry) = state.local_resources.get_mut(&expr_id) {
             entry.count -= 1;
             if entry.count == 0 {
-                state.local_resources.remove(&expr_id);
+                if let Some(entry) = state.local_resources.remove(&expr_id) {
+                    state.local_resource_ids.remove(entry.resource.name());
+                }
                 drop(state);
                 primitives.send_declare(&mut Declare {
                     interest_id: None,
@@ -1615,16 +1622,19 @@ impl Session {
                             Some(join_pub.clone().into())
                         }
                     }
-                    None => {
-                        if let Some(twin_pub) = state.publishers.values().find(|p| {
-                            p.destination != Locality::SessionLocal && p.key_expr == key_expr
-                        }) {
-                            pub_state.remote_id = twin_pub.remote_id;
+                    None => match state.twin_publishers.get_mut(&*key_expr) {
+                        Some((remote_id, count)) => {
+                            pub_state.remote_id = *remote_id;
+                            *count += 1;
                             None
-                        } else {
+                        }
+                        None => {
+                            state
+                                .twin_publishers
+                                .insert((*key_expr).to_owned(), (id, 1));
                             Some(key_expr.clone())
                         }
-                    }
+                    },
                 }
             })
             .flatten();
@@ -1657,9 +1667,19 @@ impl Session {
             if pub_state.destination != Locality::SessionLocal {
                 // Note: there might be several publishers on the same KeyExpr.
                 // Before calling forget_publishers(key_expr), check if this was the last one.
-                if !state.publishers.values().any(|p| {
-                    p.destination != Locality::SessionLocal && p.remote_id == pub_state.remote_id
-                }) {
+                let last = match state.twin_publishers.get_mut(&*pub_state.key_expr) {
+                    Some((_, count)) => {
+                        *count -= 1;
+                        *count == 0
+                    }
+                    // an aggregated publisher
+                    None => !state.publishers.values().any(|p| {
+                        p.destination != Locality::SessionLocal
+                            && p.remote_id == pub_state.remote_id
+                    }),
+                };
+                if last {
+                    state.twin_publishers.remove(&*pub_state.key_expr);
                     drop(state);
                     primitives.send_interest(&mut Interest {
                         id: pub_state.remote_id,
@@ -3723,6 +3743,7 @@ impl Closee for WeakSession {
             let _subscribers = std::mem::take(&mut state.subscribers);
             let _liveliness_subscribers = std::mem::take(&mut state.liveliness_subscribers);
             let _local_resources = std::mem::take(&mut state.local_resources);
+            state.local_resource_ids.clear();
             let _remote_resources = std::mem::take(&mut state.remote_resources);
             let _queries = std::mem::take(&mut state.queries);
             let _matching_listeners = std::mem::take(&mut state.matching_listeners);

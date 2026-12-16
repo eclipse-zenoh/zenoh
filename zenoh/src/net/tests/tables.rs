@@ -35,7 +35,7 @@ use crate::{
                 face::{Face, FaceState},
                 pubsub::SubscriberInfo,
                 queries::route_send_response,
-                tables::TablesData,
+                tables::{TablesData, TablesLock},
             },
             gateway::*,
             RoutingContext,
@@ -199,6 +199,67 @@ fn match_test() {
             }
         }
     }
+}
+
+#[test]
+fn match_wild_siblings_test() {
+    // A chunk without wildcards is looked up among the children of a resource, rather than
+    // compared with each of them: it must still find the siblings holding a wildcard, and no
+    // longer find them once they are unregistered.
+    fn matches(tables: &TablesLock, key_expr: &str) -> Vec<String> {
+        let key_expr = keyexpr::new(key_expr).unwrap();
+        let mut matches = Resource::get_matches(&zread!(tables.tables).data, key_expr)
+            .iter()
+            .map(|m| m.upgrade().unwrap().expr().to_string())
+            .collect::<Vec<_>>();
+        matches.sort();
+        matches
+    }
+    fn wild_children(tables: &TablesLock, expr: &str) -> Vec<String> {
+        let tables = zread!(tables.tables);
+        let res = Resource::get_resource(tables.data._get_root(), expr).unwrap();
+        let mut wild_children = res.wild_children.clone();
+        wild_children.sort();
+        wild_children
+    }
+
+    let router = new_router();
+    let tables = router.tables.clone();
+
+    let primitives = Arc::new(DummyPrimitives {});
+    let face = router.new_session(primitives);
+    let key_exprs = [
+        "a", "b", "*", "a$*", "**", "x/a", "x/b", "x/*", "x/a$*", "x/**", "*/a",
+    ];
+    for (i, key_expr) in key_exprs.iter().enumerate() {
+        register_expr(
+            &tables,
+            &mut face.state.clone(),
+            i.try_into().unwrap(),
+            &(*key_expr).into(),
+        );
+    }
+    assert_eq!(matches(&tables, "a"), ["*", "**", "a", "a$*"]);
+    assert_eq!(
+        matches(&tables, "x/a"),
+        ["**", "*/a", "x/*", "x/**", "x/a", "x/a$*"]
+    );
+    assert_eq!(matches(&tables, "x/c"), ["**", "x/*", "x/**"]);
+    assert_eq!(wild_children(&tables, ""), ["*", "**", "a$*"]);
+    assert_eq!(wild_children(&tables, "x"), ["/*", "/**", "/a$*"]);
+
+    for key_expr in ["*", "a$*", "x/*", "x/a$*", "*/a"] {
+        let id = key_exprs.iter().position(|ke| *ke == key_expr).unwrap();
+        unregister_expr(&tables, &mut face.state.clone(), id.try_into().unwrap());
+    }
+    assert_eq!(matches(&tables, "a"), ["**", "a"]);
+    assert_eq!(matches(&tables, "x/a"), ["**", "x/**", "x/a"]);
+    assert_eq!(matches(&tables, "x/c"), ["**", "x/**"]);
+    assert_eq!(wild_children(&tables, ""), ["**"]);
+    assert_eq!(wild_children(&tables, "x"), ["/**"]);
+
+    register_expr(&tables, &mut face.state.clone(), 100, &"x/*".into());
+    assert_eq!(matches(&tables, "x/a"), ["**", "x/*", "x/**", "x/a"]);
 }
 
 #[test]
