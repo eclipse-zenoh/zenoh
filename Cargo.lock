@@ -5235,6 +5235,7 @@ name = "zenoh-link-tcp"
 version = "1.10.2"
 dependencies = [
  "async-trait",
+ "flume",
  "socket2 0.5.10",
  "tokio",
  "tokio-util",

@@ -61,7 +61,11 @@ unsafe impl Sync for LinkUnicastTcp {}
 /// socket is writable again, and whoever holds the routing tables while pushing to
 /// that link is stuck until `wait_before_close` expires.
 ///
-/// The workers of the TX runtime only run TX tasks, which never block.
+/// The workers of the TX runtime only run TX tasks. A TX task blocks its worker in one
+/// case only: when its link is closed while a sender waits for a batch of that link, it
+/// waits for that sender, for at most what is left of the wait before drop or close.
+/// That stops every TX task already, and with this registration the readiness events
+/// of the TCP links as well.
 fn drive_with_tx_runtime(stream: TcpStream) -> std::io::Result<TcpStream> {
     let stream = stream.into_std()?;
     let _guard = zenoh_runtime::ZRuntime::TX.enter();
@@ -433,7 +437,10 @@ async fn accept_task(
                         let stream = match drive_with_tx_runtime(stream) {
                             Ok(stream) => stream,
                             Err(e) => {
-                                tracing::debug!("Can not accept TCP connection: {}", e);
+                                tracing::warn!(
+                                    "Dropping the TCP connection from {}: can not register it with the TX runtime: {}",
+                                    dst_addr, e
+                                );
                                 continue;
                             }
                         };
@@ -489,5 +496,90 @@ mod tests {
                 assert_eq!(linger, None);
             }
         });
+    }
+
+    const TIMEOUT: Duration = Duration::from_secs(10);
+
+    // Blocks the only worker of `runtime` until the returned sender is dropped.
+    fn block_worker(runtime: zenoh_runtime::ZRuntime) -> std::sync::mpsc::Sender<()> {
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let (blocked_tx, blocked_rx) = std::sync::mpsc::channel();
+        runtime.spawn(async move {
+            blocked_tx.send(()).unwrap();
+            let _ = released.recv();
+        });
+        blocked_rx.recv_timeout(TIMEOUT).unwrap();
+        release
+    }
+
+    // Fills the socket of `link` from the TX runtime and checks that the write resumes
+    // once `peer` reads, although the runtime that created the socket is blocked.
+    fn write_resumes(link: LinkUnicast, mut peer: std::net::TcpStream) {
+        const SIZE: usize = 16 * 1024 * 1024;
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        zenoh_runtime::ZRuntime::TX.spawn(async move {
+            let _ = done_tx.send(link.write_all(&vec![0u8; SIZE], None).await.is_ok());
+        });
+        // Let the write fill the socket buffers and wait for the socket to be writable.
+        assert!(done_rx.recv_timeout(Duration::from_millis(500)).is_err());
+
+        let reader = std::thread::spawn(move || {
+            let mut buf = vec![0u8; 65536];
+            let mut read = 0;
+            while read < SIZE {
+                match std::io::Read::read(&mut peer, &mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => read += n,
+                }
+            }
+            read
+        });
+        assert_eq!(done_rx.recv_timeout(TIMEOUT), Ok(true));
+        assert_eq!(reader.join().unwrap(), SIZE);
+    }
+
+    // The link must make progress while the worker of the Net runtime, where an outgoing
+    // connection is created, is blocked. See `drive_with_tx_runtime`.
+    #[test]
+    fn outgoing_tcp_link_writes_while_net_runtime_is_blocked() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint: EndPoint = format!("tcp/{}", listener.local_addr().unwrap())
+            .parse()
+            .unwrap();
+
+        let (new_link_tx, _new_link_rx) = flume::unbounded();
+        let manager = LinkManagerUnicastTcp::new(new_link_tx);
+        let (link_tx, link_rx) = std::sync::mpsc::channel();
+        zenoh_runtime::ZRuntime::Net.spawn(async move {
+            let _ = link_tx.send(manager.new_link(endpoint).await);
+        });
+        let link = link_rx.recv_timeout(TIMEOUT).unwrap().unwrap();
+        let (peer, _) = listener.accept().unwrap();
+
+        let _release = block_worker(zenoh_runtime::ZRuntime::Net);
+        write_resumes(link, peer);
+    }
+
+    // Same for the Acceptor runtime, where an incoming connection is accepted.
+    #[test]
+    fn incoming_tcp_link_writes_while_acceptor_runtime_is_blocked() {
+        let (new_link_tx, new_link_rx) = flume::unbounded();
+        let manager = LinkManagerUnicastTcp::new(new_link_tx);
+        let (locator_tx, locator_rx) = std::sync::mpsc::channel();
+        zenoh_runtime::ZRuntime::Application.spawn(async move {
+            let endpoint: EndPoint = "tcp/127.0.0.1:0".parse().unwrap();
+            let locator = manager.new_listener(endpoint).await;
+            // Hand the manager back: dropping it would stop the listener.
+            let _ = locator_tx.send((locator, manager));
+        });
+        let (locator, _manager) = locator_rx.recv_timeout(TIMEOUT).unwrap();
+        let locator = locator.unwrap();
+
+        let peer = std::net::TcpStream::connect(locator.address().as_str()).unwrap();
+        let link = new_link_rx.recv_timeout(TIMEOUT).unwrap();
+
+        let _release = block_worker(zenoh_runtime::ZRuntime::Acceptor);
+        write_resumes(link, peer);
     }
 }
