@@ -61,11 +61,10 @@ unsafe impl Sync for LinkUnicastTcp {}
 /// socket is writable again, and whoever holds the routing tables while pushing to
 /// that link is stuck until `wait_before_close` expires.
 ///
-/// The workers of the TX runtime only run TX tasks. A TX task blocks its worker in one
-/// case only: when its link is closed while a sender waits for a batch of that link, it
-/// waits for that sender, for at most what is left of the wait before drop or close.
-/// That stops every TX task already, and with this registration the readiness events
-/// of the TCP links as well.
+/// The workers of the TX runtime only run TX tasks, unless it is handed over to another
+/// runtime. A TX task can still block its worker: when its link is closed while senders
+/// wait for a batch of that link, it waits for them. That stops every TX task already,
+/// and with this registration the readiness events of the TCP links as well.
 fn drive_with_tx_runtime(stream: TcpStream) -> std::io::Result<TcpStream> {
     let stream = stream.into_std()?;
     let _guard = zenoh_runtime::ZRuntime::TX.enter();
