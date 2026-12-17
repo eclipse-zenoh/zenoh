@@ -518,10 +518,15 @@ mod tests {
 
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         zenoh_runtime::ZRuntime::TX.spawn(async move {
-            let _ = done_tx.send(link.write_all(&vec![0u8; SIZE], None).await.is_ok());
+            let res = link.write_all(&vec![0u8; SIZE], None).await;
+            let _ = done_tx.send(res.map_err(|e| e.to_string()));
         });
-        // Let the write fill the socket buffers and wait for the socket to be writable.
-        assert!(done_rx.recv_timeout(Duration::from_millis(500)).is_err());
+        // Let the write fill the socket buffers, so that it has to wait for the socket to
+        // be writable. Some platforms take the whole buffer at once: nothing to check then.
+        if let Ok(res) = done_rx.recv_timeout(Duration::from_millis(500)) {
+            assert_eq!(res, Ok(()));
+            return;
+        }
 
         let reader = std::thread::spawn(move || {
             let mut buf = vec![0u8; 65536];
@@ -534,7 +539,7 @@ mod tests {
             }
             read
         });
-        assert_eq!(done_rx.recv_timeout(TIMEOUT), Ok(true));
+        assert_eq!(done_rx.recv_timeout(TIMEOUT), Ok(Ok(())));
         assert_eq!(reader.join().unwrap(), SIZE);
     }
 
