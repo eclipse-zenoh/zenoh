@@ -252,3 +252,68 @@ fn test_current_interest_finalization(mode: WhatAmI) {
 
     assert_eq!(s.recorder().declare_finals().len(), 1)
 }
+
+/// Test that an `Interest` with `mode = Final` received from a north-bound non-peer face (e.g. the
+/// router of a client) is ignored like the corresponding `interest()` messages are, instead of
+/// reaching the north hat's `unregister_interest`, which is unreachable for the client hat.
+///
+/// Regression test for <https://github.com/eclipse-zenoh/zenoh/issues/2960>.
+#[test_case::test_matrix([WhatAmI::Client, WhatAmI::Peer])]
+fn test_interest_final_from_north_bound_router_is_ignored(mode: WhatAmI) {
+    try_init_tracing_subscriber();
+
+    let g = HarnessBuilder::new()
+        .mode(mode)
+        .subregions([Region::Local])
+        .build();
+    let s = g.new_session();
+    let n = g.new_face(
+        FaceDef::default()
+            .region(Region::North)
+            .remote_bound(Bound::South)
+            .mode(WhatAmI::Router),
+    );
+
+    n.interest(
+        1,
+        InterestMode::Final,
+        InterestOptions::KEYEXPRS + InterestOptions::SUBSCRIBERS,
+        "test",
+    );
+
+    // The routing tables must still be usable (no panic, no poisoned lock).
+    s.declare_subscriber(None, 1, "test");
+    assert_eq!(n.recorder().subscribers().len(), 1);
+}
+
+/// Test that an `Interest` with `mode = Final` from a south-bound client face is still honored:
+/// declarations made after it are no longer propagated to that face.
+#[test]
+fn test_interest_final_from_south_bound_client_is_honored() {
+    try_init_tracing_subscriber();
+
+    let r = Region::default_south(WhatAmI::Client);
+    let g = HarnessBuilder::new()
+        .mode(WhatAmI::Router)
+        .subregions([Region::Local, r])
+        .build();
+    let s = g.new_session();
+    let c = g.new_face(FaceDef::default().mode(WhatAmI::Client).region(r));
+
+    c.interest(
+        1,
+        InterestMode::Future,
+        InterestOptions::KEYEXPRS + InterestOptions::SUBSCRIBERS,
+        "test/**",
+    );
+    s.declare_subscriber(None, 1, "test/a");
+    assert_eq!(c.recorder().subscribers().len(), 1);
+
+    c.interest_wildcard(1, InterestMode::Final, InterestOptions::empty());
+    s.declare_subscriber(None, 2, "test/b");
+    assert_eq!(
+        c.recorder().subscribers().len(),
+        1,
+        "no subscriber should be propagated to the client face after its InterestFinal"
+    );
+}

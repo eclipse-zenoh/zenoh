@@ -347,6 +347,19 @@ impl Face {
         ret
     )]
     pub(crate) fn interest_final(&self, msg: &Interest) {
+        if self.state.region.bound().is_north() && !self.state.whatami.is_peer() {
+            tracing::error!(
+                src = %self.state,
+                "Ignoring final interest from non-peer north-bound face (illegal)"
+            );
+            return;
+        }
+
+        if self.state.whatami.is_router() {
+            tracing::warn!("Ignoring final interest from router (unsupported)");
+            return;
+        }
+
         let mut wtables = zwrite!(self.tables.tables);
         let tables = &mut *wtables;
 
