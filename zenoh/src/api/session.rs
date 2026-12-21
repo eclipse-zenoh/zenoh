@@ -260,6 +260,13 @@ impl SessionState {
         Some(&self.local_resources.get(id)?.resource)
     }
 
+    /// Whether the declaration of `id` has been sent.
+    pub(crate) fn is_declared(&self, id: ExprId) -> bool {
+        self.local_resources
+            .get(&id)
+            .is_some_and(|res| res.declared)
+    }
+
     #[inline]
     fn get_remote_res(&self, id: &ExprId, mapping: Mapping) -> Option<&Resource> {
         match mapping {
@@ -1488,11 +1495,13 @@ impl Session {
         Duration::from_millis(self.0.runtime.get_config().queries_default_timeout_ms())
     }
 
+    /// Returns the id of `prefix`, and whether its declaration has been sent: until it is, the id
+    /// must not be used on the wire. Returns `None` if it has not been sent and `force` is false.
     pub(crate) fn declare_prefix<'a>(
         &'a self,
         prefix: &'a str,
         force: bool,
-    ) -> impl Resolve<ZResult<Option<ExprId>>> + 'a {
+    ) -> impl Resolve<ZResult<Option<(ExprId, bool)>>> + 'a {
         ResolveClosure::new(move || {
             trace!("declare_prefix({:?})", prefix);
             let mut state = zwrite!(self.0.state);
@@ -1502,9 +1511,13 @@ impl Session {
                 .iter_mut()
                 .find(|(_expr_id, res)| res.resource.name() == prefix)
             {
+                // The declaration may still be sent by another thread, or by this one from code
+                // that the routing tables call with their locks held, such as a `tracing` layer.
+                // Waiting for it could deadlock: a forced call does not wait, and its key
+                // expression does not use the id on the wire before the declaration is sent.
                 Some((expr_id, res)) if force || res.declared => {
                     res.count += 1;
-                    Ok(Some(*expr_id))
+                    Ok(Some((*expr_id, res.declared)))
                 }
                 Some(_) => Ok(None),
                 None => {
@@ -1549,7 +1562,7 @@ impl Session {
                     if let Some(res) = state.local_resources.get_mut(&expr_id) {
                         res.declared = true;
                     }
-                    Ok(Some(expr_id))
+                    Ok(Some((expr_id, true)))
                 }
             }
         })
@@ -2519,7 +2532,9 @@ impl Session {
         trace!("write({:?}, [...])", key_expr);
         let state = zread!(self.0.state);
         let primitives = state.primitives()?;
-        let wire_expr = key_expr.to_wire(self);
+        // A key expression declared while its declaration was still being sent uses the id once
+        // it has been sent: local subscribers are then found without checking each of them.
+        let wire_expr = key_expr.to_wire_with_state(self, &state);
         let mut callbacks = SubscriberCallbacks::default();
         if destination != Locality::Remote {
             callbacks =
@@ -3759,5 +3774,512 @@ impl Closeable for Session {
 
     fn get_closee(&self) -> Self::TClosee {
         self.downgrade()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        any::Any,
+        sync::{
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+            mpsc, Arc, Condvar, Mutex,
+        },
+        thread,
+        time::Duration,
+    };
+
+    use zenoh_core::Wait;
+    use zenoh_protocol::{
+        core::{ExprId, Reliability},
+        network::{
+            declare::DeclareBody, interest::Interest, Declare, Push, Request, Response,
+            ResponseFinal,
+        },
+    };
+    use zenoh_result::ZResult;
+
+    use super::{open, KeyExpr, SampleKind, Session};
+    use crate::{net::primitives::Primitives, Config};
+
+    const KEY: &str = "test/declare_prefix";
+    const TIMEOUT: Duration = Duration::from_secs(10);
+
+    /// Code run by the thread that sends a `DeclareKeyExpr`.
+    type OnSend = Box<dyn FnOnce() + Send>;
+
+    /// Forwards everything to the primitives of a session, but can hold the next
+    /// `DeclareKeyExpr` of `KEY` until it is opened, and run code on the thread that sends it.
+    /// It also records the key expression of each `Push`.
+    struct DeclareGate {
+        inner: Arc<dyn Primitives>,
+        declarations: AtomicUsize,
+        undeclarations: Mutex<Vec<ExprId>>,
+        pushes: Mutex<Vec<(ExprId, String)>>,
+        held: Mutex<Option<mpsc::Sender<()>>>,
+        open: Mutex<bool>,
+        opened: Condvar,
+        fail_held: AtomicBool,
+        on_send: Mutex<Option<OnSend>>,
+    }
+
+    impl DeclareGate {
+        fn install(session: &Session) -> Arc<Self> {
+            let mut state = zwrite!(session.0.state);
+            let gate = Arc::new(Self {
+                inner: state.primitives.take().unwrap(),
+                declarations: AtomicUsize::new(0),
+                undeclarations: Mutex::new(Vec::new()),
+                pushes: Mutex::new(Vec::new()),
+                held: Mutex::new(None),
+                open: Mutex::new(true),
+                opened: Condvar::new(),
+                fail_held: AtomicBool::new(false),
+                on_send: Mutex::new(None),
+            });
+            state.primitives = Some(gate.clone());
+            gate
+        }
+
+        /// Holds the next `DeclareKeyExpr` of `KEY`; the receiver gets a message once it is held.
+        fn hold_next(&self) -> mpsc::Receiver<()> {
+            let (sender, receiver) = mpsc::channel();
+            *self.held.lock().unwrap() = Some(sender);
+            *self.open.lock().unwrap() = false;
+            receiver
+        }
+
+        fn open(&self) {
+            *self.open.lock().unwrap() = true;
+            self.opened.notify_all();
+        }
+
+        /// Opens the gate, and makes the thread that sends the held declaration panic instead.
+        fn fail_held(&self) {
+            self.fail_held.store(true, Ordering::SeqCst);
+            self.open();
+        }
+
+        /// Runs `on_send` on the thread that sends the next `DeclareKeyExpr` of `KEY`, before
+        /// sending it, like code that the routing tables call, such as a `tracing` layer.
+        fn on_next_send(&self, on_send: OnSend) {
+            *self.on_send.lock().unwrap() = Some(on_send);
+        }
+
+        /// The number of `DeclareKeyExpr` of `KEY` sent so far.
+        fn declarations(&self) -> usize {
+            self.declarations.load(Ordering::SeqCst)
+        }
+
+        /// The ids of the `UndeclareKeyExpr` sent so far.
+        fn undeclarations(&self) -> Vec<ExprId> {
+            self.undeclarations.lock().unwrap().clone()
+        }
+
+        /// The scope and suffix of the `Push` sent since the last call.
+        fn take_pushes(&self) -> Vec<(ExprId, String)> {
+            std::mem::take(&mut self.pushes.lock().unwrap())
+        }
+    }
+
+    impl Primitives for DeclareGate {
+        fn send_interest(&self, msg: &mut Interest) {
+            self.inner.send_interest(msg)
+        }
+
+        fn send_declare(&self, msg: &mut Declare) {
+            match &msg.body {
+                DeclareBody::DeclareKeyExpr(declaration) if declaration.wire_expr.suffix == KEY => {
+                    let on_send = self.on_send.lock().unwrap().take();
+                    if let Some(on_send) = on_send {
+                        on_send();
+                    }
+                    self.declarations.fetch_add(1, Ordering::SeqCst);
+                    let held = self.held.lock().unwrap().take();
+                    if let Some(held) = held {
+                        let _ = held.send(());
+                        let open = self.open.lock().unwrap();
+                        drop(self.opened.wait_while(open, |open| !*open).unwrap());
+                        if self.fail_held.load(Ordering::SeqCst) {
+                            panic!("the held declaration fails");
+                        }
+                    }
+                }
+                DeclareBody::UndeclareKeyExpr(undeclaration) => {
+                    self.undeclarations.lock().unwrap().push(undeclaration.id);
+                }
+                _ => {}
+            }
+            self.inner.send_declare(msg)
+        }
+
+        fn send_push_consume(&self, msg: &mut Push, reliability: Reliability, consume: bool) {
+            self.pushes
+                .lock()
+                .unwrap()
+                .push((msg.wire_expr.scope, msg.wire_expr.suffix.to_string()));
+            self.inner.send_push_consume(msg, reliability, consume)
+        }
+
+        fn send_request(&self, msg: &mut Request) {
+            self.inner.send_request(msg)
+        }
+
+        fn send_response(&self, msg: &mut Response) {
+            self.inner.send_response(msg)
+        }
+
+        fn send_response_final(&self, msg: &mut ResponseFinal) {
+            self.inner.send_response_final(msg)
+        }
+
+        fn send_close(&self) {
+            self.inner.send_close()
+        }
+
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+
+    /// Opens the gate when dropped, so that a failed assertion does not leave threads held.
+    struct OpenOnDrop(Arc<DeclareGate>);
+
+    impl Drop for OpenOnDrop {
+        fn drop(&mut self) {
+            self.0.open();
+        }
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct Entry {
+        id: ExprId,
+        declared: bool,
+        count: usize,
+    }
+
+    fn entry(session: &Session) -> Option<Entry> {
+        zread!(session.0.state)
+            .local_resources
+            .iter()
+            .find(|(_, res)| res.resource.name() == KEY)
+            .map(|(id, res)| Entry {
+                id: *id,
+                declared: res.declared,
+                count: res.count,
+            })
+    }
+
+    fn isolated_session() -> Session {
+        let mut config = Config::default();
+        config
+            .insert_json5("scouting/multicast/enabled", "false")
+            .unwrap();
+        config.insert_json5("listen/endpoints", "[]").unwrap();
+        config.insert_json5("connect/endpoints", "[]").unwrap();
+        open(config).wait().unwrap()
+    }
+
+    type Declared = mpsc::Receiver<ZResult<KeyExpr<'static>>>;
+
+    fn declare_in_thread(session: &Session) -> Declared {
+        let (sender, receiver) = mpsc::channel();
+        let session = session.clone();
+        thread::spawn(move || {
+            let _ = sender.send(session.declare_keyexpr(KEY).wait());
+        });
+        receiver
+    }
+
+    /// The id that `key_expr` uses on the wire, or 0 if it uses the full key expression.
+    fn wire_id(session: &Session, key_expr: &KeyExpr) -> ExprId {
+        let wire_expr = key_expr.to_wire(session);
+        if wire_expr.scope == 0 {
+            assert_eq!(wire_expr.suffix, KEY);
+        }
+        wire_expr.scope
+    }
+
+    /// Runs `call` with `session` in another thread, which must return although a declaration
+    /// may be held.
+    fn without_waiting<T: Send + 'static>(
+        session: &Session,
+        call: impl FnOnce(&Session) -> T + Send + 'static,
+    ) -> T {
+        let (sender, receiver) = mpsc::channel();
+        let session = session.clone();
+        thread::spawn(move || {
+            let _ = sender.send(call(&session));
+        });
+        match receiver.recv_timeout(TIMEOUT) {
+            Ok(result) => result,
+            Err(mpsc::RecvTimeoutError::Timeout) => panic!("the call waits for the declaration"),
+            Err(mpsc::RecvTimeoutError::Disconnected) => panic!("the call panicked"),
+        }
+    }
+
+    /// Declares `KEY` in another thread, and holds its `DeclareKeyExpr`.
+    fn hold_first_declaration(session: &Session, gate: &DeclareGate) -> (Declared, ExprId) {
+        let held = gate.hold_next();
+        let first = declare_in_thread(session);
+        held.recv_timeout(TIMEOUT)
+            .expect("the DeclareKeyExpr was not sent");
+        let registered = entry(session).expect("the prefix is not registered");
+        assert!(!registered.declared);
+        assert_eq!(registered.count, 1);
+        // A non-forced call falls back to the full key expression.
+        assert_eq!(not_forced(session), None);
+        (first, registered.id)
+    }
+
+    fn not_forced(session: &Session) -> Option<(ExprId, bool)> {
+        without_waiting(session, |session| {
+            session.declare_prefix(KEY, false).wait().unwrap()
+        })
+    }
+
+    /// Declares `KEY` in another thread, which must return although the declaration is not sent.
+    fn declare_without_waiting(session: &Session) -> KeyExpr<'static> {
+        without_waiting(session, |session| session.declare_keyexpr(KEY).wait()).unwrap()
+    }
+
+    #[test]
+    fn forced_declaration_does_not_use_the_id_before_it_is_sent() {
+        let session = isolated_session();
+        let gate = DeclareGate::install(&session);
+        let _open = OpenOnDrop(gate.clone());
+
+        let (first, id) = hold_first_declaration(&session, &gate);
+        let second = declare_without_waiting(&session);
+        assert_eq!(wire_id(&session, &second), 0);
+        assert_eq!(
+            entry(&session),
+            Some(Entry {
+                id,
+                declared: false,
+                count: 2,
+            })
+        );
+
+        gate.open();
+        let first = first.recv_timeout(TIMEOUT).unwrap().unwrap();
+        assert_eq!(wire_id(&session, &first), id);
+        // Except in a put, the second declaration keeps the full key expression until it is
+        // declared again, as a publisher or a subscriber does.
+        assert_eq!(wire_id(&session, &second), 0);
+        let for_subscriber = session.declare_nonwild_prefix(second.clone()).unwrap();
+        assert_eq!(wire_id(&session, &for_subscriber), id);
+        drop(for_subscriber);
+        let second = session.declare_keyexpr(second).wait().unwrap();
+        assert_eq!(wire_id(&session, &second), id);
+        assert_eq!(
+            entry(&session),
+            Some(Entry {
+                id,
+                declared: true,
+                count: 2,
+            })
+        );
+
+        session.undeclare(first).wait().unwrap();
+        session.undeclare(second).wait().unwrap();
+        assert_eq!(entry(&session), None);
+        assert_eq!(gate.declarations(), 1);
+        assert_eq!(gate.undeclarations(), [id]);
+
+        session.close().wait().unwrap();
+    }
+
+    #[test]
+    fn forced_declaration_uses_the_id_in_a_put_or_delete_once_it_is_sent() {
+        let session = isolated_session();
+        let gate = DeclareGate::install(&session);
+        let _open = OpenOnDrop(gate.clone());
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let samples = received.clone();
+        // Its prefix `test` is declared without being held.
+        let subscriber = session
+            .declare_subscriber("test/**")
+            .callback(move |sample| {
+                let payload = match sample.kind() {
+                    SampleKind::Put => sample.payload().try_to_string().unwrap().into_owned(),
+                    SampleKind::Delete => "delete".to_owned(),
+                };
+                samples
+                    .lock()
+                    .unwrap()
+                    .push((sample.key_expr().to_string(), payload));
+            })
+            .wait()
+            .unwrap();
+        let derived_key = format!("{KEY}/derived");
+
+        let (first, id) = hold_first_declaration(&session, &gate);
+        let second = declare_without_waiting(&session);
+        let derived = second.join("derived").unwrap();
+        session.put(&second, "1").wait().unwrap();
+        session.put(&derived, "2").wait().unwrap();
+        session.delete(&second).wait().unwrap();
+        assert_eq!(
+            gate.take_pushes(),
+            [
+                (0, KEY.to_owned()),
+                (0, derived_key.clone()),
+                (0, KEY.to_owned())
+            ]
+        );
+
+        gate.open();
+        let first = first.recv_timeout(TIMEOUT).unwrap().unwrap();
+        session.put(&second, "3").wait().unwrap();
+        session.put(&derived, "4").wait().unwrap();
+        session.put(&first, "5").wait().unwrap();
+        session.delete(&second).wait().unwrap();
+        assert_eq!(
+            gate.take_pushes(),
+            [
+                (id, String::new()),
+                (id, "/derived".to_owned()),
+                (id, String::new()),
+                (id, String::new())
+            ]
+        );
+        // Each put and delete is delivered once to the local subscriber.
+        let expected: Vec<(String, String)> = [
+            (KEY, "1"),
+            (derived_key.as_str(), "2"),
+            (KEY, "delete"),
+            (KEY, "3"),
+            (derived_key.as_str(), "4"),
+            (KEY, "5"),
+            (KEY, "delete"),
+        ]
+        .iter()
+        .map(|(key, payload)| (key.to_string(), payload.to_string()))
+        .collect();
+        assert_eq!(*received.lock().unwrap(), expected);
+
+        // Another session uses the full key expression, even if it has declared the same id.
+        let other_session = isolated_session();
+        let other_gate = DeclareGate::install(&other_session);
+        let other_key_exprs: Vec<KeyExpr> = (0..id)
+            .map(|n| {
+                other_session
+                    .declare_keyexpr(format!("other/{n}"))
+                    .wait()
+                    .unwrap()
+            })
+            .collect();
+        assert!(zread!(other_session.0.state).is_declared(id));
+        other_session.put(&second, "6").wait().unwrap();
+        assert_eq!(other_gate.take_pushes(), [(0, KEY.to_owned())]);
+        drop(other_key_exprs);
+        other_session.close().wait().unwrap();
+
+        drop((subscriber, first, second, derived));
+        session.close().wait().unwrap();
+    }
+
+    #[test]
+    fn forced_declaration_made_before_the_id_is_sent_can_be_undeclared() {
+        let session = isolated_session();
+        let gate = DeclareGate::install(&session);
+        let _open = OpenOnDrop(gate.clone());
+
+        let (first, id) = hold_first_declaration(&session, &gate);
+        let second = declare_without_waiting(&session);
+        // Undeclaring it from another session, or a key expression that was not declared, fails.
+        let other_session = isolated_session();
+        assert!(other_session.undeclare(second.clone()).wait().is_err());
+        other_session.close().wait().unwrap();
+        assert!(session
+            .undeclare(KeyExpr::try_from(KEY).unwrap())
+            .wait()
+            .is_err());
+        session.undeclare(second).wait().unwrap();
+        assert_eq!(
+            entry(&session),
+            Some(Entry {
+                id,
+                declared: false,
+                count: 1,
+            })
+        );
+
+        gate.open();
+        let first = first.recv_timeout(TIMEOUT).unwrap().unwrap();
+        assert_eq!(wire_id(&session, &first), id);
+        assert!(gate.undeclarations().is_empty());
+        session.undeclare(first).wait().unwrap();
+        assert_eq!(entry(&session), None);
+        assert_eq!(gate.undeclarations(), [id]);
+
+        session.close().wait().unwrap();
+    }
+
+    #[test]
+    fn forced_declaration_made_while_sending_the_id_does_not_use_it() {
+        let session = isolated_session();
+        let gate = DeclareGate::install(&session);
+        let _open = OpenOnDrop(gate.clone());
+
+        // Like a `tracing` layer that declares the key expression from a routing log message.
+        let (sender, inner) = mpsc::channel();
+        let inner_session = session.clone();
+        gate.on_next_send(Box::new(move || {
+            let _ = sender.send(inner_session.declare_keyexpr(KEY).wait());
+        }));
+        let outer = declare_in_thread(&session)
+            .recv_timeout(TIMEOUT)
+            .expect("a call made while sending the declaration waits for it")
+            .unwrap();
+        let inner = inner.recv_timeout(TIMEOUT).unwrap().unwrap();
+        let id = wire_id(&session, &outer);
+        assert_ne!(id, 0);
+        assert_eq!(wire_id(&session, &inner), 0);
+        session.undeclare(inner).wait().unwrap();
+        assert_eq!(
+            entry(&session),
+            Some(Entry {
+                id,
+                declared: true,
+                count: 1,
+            })
+        );
+        assert_eq!(gate.declarations(), 1);
+
+        session.close().wait().unwrap();
+    }
+
+    #[test]
+    fn forced_declaration_does_not_use_the_id_of_a_declaration_that_failed() {
+        let session = isolated_session();
+        let gate = DeclareGate::install(&session);
+        let _open = OpenOnDrop(gate.clone());
+
+        let (first, id) = hold_first_declaration(&session, &gate);
+        gate.fail_held();
+        assert!(matches!(
+            first.recv_timeout(TIMEOUT),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        ));
+        // The prefix stays registered without being declared: later calls use the full key
+        // expression, in a put as well.
+        let later = declare_without_waiting(&session);
+        assert_eq!(wire_id(&session, &later), 0);
+        session.put(&later, "later").wait().unwrap();
+        assert_eq!(gate.take_pushes(), [(0, KEY.to_owned())]);
+        assert_eq!(not_forced(&session), None);
+        assert_eq!(
+            entry(&session),
+            Some(Entry {
+                id,
+                declared: false,
+                count: 2,
+            })
+        );
+        assert_eq!(gate.declarations(), 1);
+
+        session.close().wait().unwrap();
     }
 }
