@@ -29,9 +29,7 @@ impl AllocatedMetadataDescriptor {
         header
             .refcount
             .store(1, std::sync::atomic::Ordering::SeqCst);
-        header
-            .watchdog_invalidated
-            .store(false, std::sync::atomic::Ordering::SeqCst);
+        header.set_watchdog_invalidated(false, std::sync::atomic::Ordering::SeqCst);
 
         // reset watchdog on allocation
         descriptor.validate();

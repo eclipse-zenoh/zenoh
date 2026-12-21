@@ -874,7 +874,7 @@ where
         retain_unordered(&mut zlock!(self.busy_list), |chunk| {
             let header = chunk.metadata.header();
             if header.refcount.load(Ordering::SeqCst) == 0
-                || (!SAFE && header.watchdog_invalidated.load(Ordering::SeqCst))
+                || (!SAFE && header.is_watchdog_invalidated(Ordering::SeqCst))
             {
                 tracing::trace!("Garbage Collecting Chunk: {:?}", chunk);
                 let descriptor_to_free = chunk.descriptor();
