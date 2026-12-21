@@ -27,13 +27,17 @@ use zenoh_protocol::{
 };
 use zenoh_result::ZResult;
 
-use crate::api::session::{Session, UndeclarableSealed, WeakSession};
+use crate::api::session::{Session, SessionState, UndeclarableSealed, WeakSession};
 
 #[derive(Debug)]
 pub(crate) struct KeyExprWireDeclaration {
     expr_id: ExprId,
     prefix_len: u32,
     session: WeakSession,
+    /// Whether the declaration of `expr_id` had been sent when this was made. If not, `expr_id`
+    /// is not used on the wire unless the state of the session shows that it has been sent
+    /// since: see [`Self::uses_id`].
+    on_wire: bool,
     undeclared: bool,
 }
 
@@ -43,10 +47,11 @@ impl KeyExprWireDeclaration {
         Ok(session
             .declare_prefix(prefix, force)
             .wait()?
-            .map(|expr_id| Self {
+            .map(|(expr_id, declared)| Self {
                 expr_id,
                 prefix_len,
                 session: session.downgrade(),
+                on_wire: declared,
                 undeclared: false,
             }))
     }
@@ -58,6 +63,14 @@ impl KeyExprWireDeclaration {
             self.undeclared = true;
             self.session.undeclare_prefix(self.expr_id)
         }
+    }
+
+    /// Whether `expr_id` can be used on the wire with `session`. `state` is the state of
+    /// `session`, if the caller holds it: it may show that a declaration that was still being
+    /// sent when this was made has been sent since.
+    fn uses_id(&self, session: &Session, state: Option<&SessionState>) -> bool {
+        self.session == *session
+            && (self.on_wire || state.is_some_and(|state| state.is_declared(self.expr_id)))
     }
 }
 
@@ -514,7 +527,7 @@ impl<'a> KeyExpr<'a> {
     pub(crate) fn is_fully_optimized(&self, session: &Session) -> bool {
         self.declaration()
             .as_ref()
-            .map(|d| d.session == *session && d.prefix_len as usize == self.key_expr().len())
+            .map(|d| d.uses_id(session, None) && d.prefix_len as usize == self.key_expr().len())
             .unwrap_or(false)
     }
 
@@ -522,7 +535,7 @@ impl<'a> KeyExpr<'a> {
         self.declaration()
             .as_ref()
             .map(|d| {
-                d.session == *session
+                d.uses_id(session, None)
                     && self
                         .key_expr()
                         .get_nonwild_prefix()
@@ -532,9 +545,14 @@ impl<'a> KeyExpr<'a> {
             .unwrap_or(false)
     }
 
-    fn to_wire_inner(&'a self, session: &Session, mapping: Mapping) -> WireExpr<'a> {
+    fn to_wire_inner(
+        &'a self,
+        session: &Session,
+        mapping: Mapping,
+        state: Option<&SessionState>,
+    ) -> WireExpr<'a> {
         match self.declaration() {
-            Some(d) if d.session == *session => WireExpr {
+            Some(d) if d.uses_id(session, state) => WireExpr {
                 scope: d.expr_id,
                 suffix: std::borrow::Cow::Borrowed(
                     &self.key_expr().as_str()[(d.prefix_len as usize)..],
@@ -550,11 +568,22 @@ impl<'a> KeyExpr<'a> {
     }
 
     pub(crate) fn to_wire(&'a self, session: &Session) -> WireExpr<'a> {
-        self.to_wire_inner(session, Mapping::Sender)
+        self.to_wire_inner(session, Mapping::Sender, None)
+    }
+
+    /// Like [`Self::to_wire`], but also uses an id whose declaration was still being sent when
+    /// this key expression was declared, if `state`, the state of `session`, shows that it has
+    /// been sent since.
+    pub(crate) fn to_wire_with_state(
+        &'a self,
+        session: &Session,
+        state: &SessionState,
+    ) -> WireExpr<'a> {
+        self.to_wire_inner(session, Mapping::Sender, Some(state))
     }
 
     pub(crate) fn to_wire_local(&'a self, session: &Session) -> WireExpr<'a> {
-        self.to_wire_inner(session, Mapping::Receiver)
+        self.to_wire_inner(session, Mapping::Receiver, None)
     }
 
     fn undeclare_with_session_check(&mut self, parent_session: Option<&Session>) -> ZResult<()> {
