@@ -53,13 +53,28 @@ const SCOUT_INITIAL_PERIOD: Duration = Duration::from_millis(1_000);
 const SCOUT_MAX_PERIOD: Duration = Duration::from_millis(8_000);
 const SCOUT_PERIOD_INCREASE_FACTOR: u32 = 2;
 
+/// Returns the interfaces, with their names, on the subnet that the scouting address `addr` is the
+/// directed broadcast address of; none if `addr` is no local subnet's broadcast address.
+fn broadcast_scouting_interfaces(addr: &SocketAddr) -> Vec<(String, IpAddr)> {
+    match addr.ip() {
+        IpAddr::V4(ip) if !ip.is_multicast() => {
+            zenoh_util::net::get_ipv4_addresses_with_broadcast(ip)
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn is_broadcast_scouting_address(addr: &SocketAddr) -> bool {
+    !broadcast_scouting_interfaces(addr).is_empty()
+}
+
 // TODO(fuzzypixelz): collapse per-interface scout sockets into one wildcard socket
 // per address family. Select egress with `set_multicast_if_*` before send;
 // serialize set+send because the socket option is mutable.
 /// UDP scout socket for one multicast egress interface.
 ///
-/// The socket is wildcard-bound; `iface` pins multicast egress via socket
-/// options.[^mcast-if]
+/// For multicast, the socket is wildcard-bound and `iface` pins multicast egress via
+/// socket options.[^mcast-if] For broadcast, the socket is bound to `iface`.
 ///
 /// [^mcast-if]: [`Socket::set_multicast_if_v4`], [`Socket::set_multicast_if_v6`].
 pub(crate) struct ScoutSocket {
@@ -202,7 +217,7 @@ impl Runtime {
 
         if scouting {
             if listen || peers.is_empty() {
-                let ifaces = Runtime::get_interfaces(&ifaces);
+                let ifaces = Runtime::get_scouting_interfaces(&ifaces, &addr)?;
                 let mcast_socket = if listen {
                     Some(Runtime::bind_mcast_port(&addr, &ifaces, multicast_ttl).await?)
                 } else {
@@ -213,7 +228,9 @@ impl Runtime {
                 } else {
                     let sockets: Vec<ScoutSocket> = ifaces
                         .into_iter()
-                        .filter_map(|iface| Runtime::bind_ucast_port(iface, multicast_ttl).ok())
+                        .filter_map(|iface| {
+                            Runtime::bind_scout_port(iface, &addr, multicast_ttl).ok()
+                        })
                         .collect();
                     if sockets.is_empty() {
                         bail!("Unable to bind UDP port to any multicast interface!")
@@ -333,12 +350,12 @@ impl Runtime {
             let config = &config_guard;
             unwrap_or_default!(config.scouting().multicast().ttl())
         };
-        let ifaces = Runtime::get_interfaces(&ifaces);
+        let ifaces = Runtime::get_scouting_interfaces(&ifaces, &addr)?;
         let mcast_socket = Runtime::bind_mcast_port(&addr, &ifaces, multicast_ttl).await?;
         if !ifaces.is_empty() {
             let sockets: Vec<ScoutSocket> = ifaces
                 .into_iter()
-                .filter_map(|iface| Runtime::bind_ucast_port(iface, multicast_ttl).ok())
+                .filter_map(|iface| Runtime::bind_scout_port(iface, &addr, multicast_ttl).ok())
                 .collect();
             if !sockets.is_empty() {
                 let this = self.clone();
@@ -720,6 +737,37 @@ impl Runtime {
         }
     }
 
+    /// Returns the interfaces to scout on with the scouting address `addr`.
+    ///
+    /// For a subnet's broadcast address these are the interfaces, among `names`, on that subnet.
+    pub fn get_scouting_interfaces(names: &str, addr: &SocketAddr) -> ZResult<Vec<IpAddr>> {
+        let subnet_ifaces = broadcast_scouting_interfaces(addr);
+        if subnet_ifaces.is_empty() {
+            return Ok(Runtime::get_interfaces(names));
+        }
+        if names == "auto" {
+            return Ok(subnet_ifaces.into_iter().map(|(_, ip)| ip).collect());
+        }
+        let selectors: Vec<&str> = names.split(',').map(str::trim).collect();
+        let ifaces: Vec<IpAddr> = subnet_ifaces
+            .into_iter()
+            .filter(|(name, ip)| {
+                selectors.iter().any(|selector| {
+                    *selector == name.as_str() || selector.parse::<IpAddr>().is_ok_and(|s| s == *ip)
+                })
+            })
+            .map(|(_, ip)| ip)
+            .collect();
+        if ifaces.is_empty() {
+            bail!(
+                "Scouting address {} is a subnet broadcast address, but none of the scouting interfaces '{}' is on that subnet",
+                addr,
+                names
+            );
+        }
+        Ok(ifaces)
+    }
+
     pub fn get_interfaces(names: &str) -> Vec<IpAddr> {
         if names == "auto" {
             let ifaces = zenoh_util::net::get_multicast_interfaces();
@@ -770,6 +818,17 @@ impl Runtime {
             tracing::error!("Unable to set SO_REUSEADDR option: {}", err);
             bail!(err => "Unable to set SO_REUSEADDR option");
         }
+        // BSD-derived systems, unlike Linux, share a non-multicast address between sockets only
+        // with SO_REUSEPORT.
+        #[cfg(all(unix, not(any(target_os = "solaris", target_os = "illumos"))))]
+        {
+            if is_broadcast_scouting_address(sockaddr) {
+                if let Err(err) = socket.set_reuse_port(true) {
+                    tracing::error!("Unable to set SO_REUSEPORT option: {}", err);
+                    bail!(err => "Unable to set SO_REUSEPORT option");
+                }
+            }
+        }
         let addr: IpAddr = {
             #[cfg(unix)]
             {
@@ -805,6 +864,9 @@ impl Runtime {
                     )
                 }
             },
+            IpAddr::V4(addr) if is_broadcast_scouting_address(sockaddr) => {
+                tracing::debug!("Scouting address {} is a broadcast address", addr)
+            }
             IpAddr::V4(addr) => {
                 for iface in ifaces {
                     if let IpAddr::V4(iface_addr) = iface {
@@ -846,6 +908,70 @@ impl Runtime {
         let udp_socket = zenoh_runtime::ZRuntime::Net
             .block_in_place(async { UdpSocket::from_std(socket.into()) })?;
         Ok(udp_socket)
+    }
+
+    /// Binds a scout socket for `iface` and the scouting address `addr`.
+    pub(crate) fn bind_scout_port(
+        iface: IpAddr,
+        addr: &SocketAddr,
+        multicast_ttl: u32,
+    ) -> ZResult<ScoutSocket> {
+        if is_broadcast_scouting_address(addr) {
+            Runtime::bind_bcast_port(iface).map_err(|err| {
+                tracing::warn!("{}", err);
+                err
+            })
+        } else {
+            Runtime::bind_ucast_port(iface, multicast_ttl)
+        }
+    }
+
+    /// Binds a broadcast scout socket to `iface`.
+    ///
+    /// Multicast egress options don't steer broadcasts. Binding the interface address keeps
+    /// the scouts' source address `iface`, which the responder uses to ignore its own scouts.
+    fn bind_bcast_port(iface: IpAddr) -> ZResult<ScoutSocket> {
+        let bind_addr = SocketAddr::new(iface, 0);
+        let socket =
+            Socket::new(Domain::for_address(bind_addr), Type::DGRAM, None).map_err(|err| {
+                zerror!(
+                    "Unable to create UDP broadcast scout socket for interface {}: {}",
+                    iface,
+                    err
+                )
+            })?;
+        socket.set_broadcast(true).map_err(|err| {
+            zerror!(
+                "Unable to enable broadcast on UDP scout socket for interface {}: {}",
+                iface,
+                err
+            )
+        })?;
+        socket.bind(&bind_addr.into()).map_err(|err| {
+            zerror!(
+                "Unable to bind UDP broadcast scout socket to {}: {}",
+                bind_addr,
+                err
+            )
+        })?;
+        socket.set_nonblocking(true).map_err(|err| {
+            zerror!(
+                "Unable to make UDP broadcast scout socket for interface {} non-blocking: {}",
+                iface,
+                err
+            )
+        })?;
+        // UdpSocket::from_std requires a runtime even though it's a sync function
+        let socket = zenoh_runtime::ZRuntime::Net
+            .block_in_place(async { UdpSocket::from_std(socket.into()) })
+            .map_err(|err| {
+                zerror!(
+                    "Unable to create async UDP broadcast scout socket for interface {}: {}",
+                    iface,
+                    err
+                )
+            })?;
+        Ok(ScoutSocket { socket, iface })
     }
 
     /// Binds a scout socket for `iface`.
@@ -1636,6 +1762,59 @@ mod tests {
             .expect("timed out waiting for loopback multicast packet")
             .unwrap();
         assert_eq!(&buf[..n], payload);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn scout_sender_can_broadcast_on_loopback() {
+        let probe = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 255, 255, 255)), 0);
+        let ifaces = Runtime::get_scouting_interfaces("lo", &probe).unwrap();
+        assert!(
+            matches!(ifaces[..], [iface] if iface.is_loopback()),
+            "{ifaces:?}"
+        );
+        let rx = Runtime::bind_mcast_port(&probe, &ifaces, 1).await.unwrap();
+        let dst = SocketAddr::new(probe.ip(), rx.local_addr().unwrap().port());
+        let tx = Runtime::bind_scout_port(ifaces[0], &dst, 1).unwrap();
+        let payload = b"zenoh loopback broadcast regression";
+
+        let sent = tx.send_multicast(payload, dst).await.unwrap();
+        assert_eq!(sent, payload.len());
+
+        let mut buf = [0; 256];
+        let (n, source) = timeout(Duration::from_secs(2), rx.recv_from(&mut buf))
+            .await
+            .expect("timed out waiting for loopback broadcast packet")
+            .unwrap();
+        assert_eq!(&buf[..n], payload);
+        // The responder recognises its own scouts by this source address.
+        assert_eq!(source, tx.socket.local_addr().unwrap());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn scouting_interfaces_select_subnet_by_name_or_address() {
+        let broadcast: SocketAddr = "127.255.255.255:7446".parse().unwrap();
+        let by_name = Runtime::get_scouting_interfaces("lo", &broadcast).unwrap();
+        assert!(
+            matches!(by_name[..], [iface] if iface.is_loopback()),
+            "{by_name:?}"
+        );
+        let by_address = Runtime::get_scouting_interfaces(&by_name[0].to_string(), &broadcast);
+        assert_eq!(by_address.unwrap(), by_name);
+        assert!(Runtime::get_scouting_interfaces("192.0.2.1", &broadcast).is_err());
+    }
+
+    #[test]
+    fn scouting_interfaces_keep_other_addresses_as_before() {
+        for addr in ["224.0.0.224:7446", "127.0.0.1:7446", "255.255.255.255:7446"] {
+            let addr: SocketAddr = addr.parse().unwrap();
+            assert_eq!(
+                Runtime::get_scouting_interfaces("auto", &addr).unwrap(),
+                Runtime::get_interfaces("auto"),
+                "{addr}"
+            );
+        }
     }
 
     /// Waits for a transport to `zid` whose session has recorded `endpoint` as the one it

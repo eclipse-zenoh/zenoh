@@ -168,11 +168,11 @@ pub(crate) fn _scout(
         zenoh_config::defaults::scouting::multicast::interface,
         |s| s.as_ref(),
     );
-    let ifaces = Runtime::get_interfaces(ifaces);
+    let ifaces = Runtime::get_scouting_interfaces(ifaces, &addr)?;
     if !ifaces.is_empty() {
         let sockets = ifaces
             .into_iter()
-            .filter_map(|iface| Runtime::bind_ucast_port(iface, multicast_ttl).ok())
+            .filter_map(|iface| Runtime::bind_scout_port(iface, &addr, multicast_ttl).ok())
             .collect::<Vec<_>>();
         if !sockets.is_empty() {
             let cancellation_token = TerminatableTask::create_cancellation_token();
