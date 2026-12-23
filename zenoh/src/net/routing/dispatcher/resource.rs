@@ -321,8 +321,167 @@ pub(crate) fn get_or_set_route<T: Clone>(
 pub(crate) type DataRoutes = Routes<Arc<Route>>;
 pub(crate) type QueryRoutes = Routes<Arc<QueryTargetQablSet>>;
 
+const SMALL_MATCHES_THRESHOLD: usize = 16;
+const SHRINK_MATCHES_THRESHOLD: usize = 8;
+
+/// Set of resources matching a given [`Resource`], stored densely for iteration
+/// with a lazy pointer-to-index map to keep lookups and removals O(1) for
+/// wildcard resources with many matches.
+#[derive(Default)]
+pub(crate) struct ResourceMatches {
+    list: Vec<Weak<Resource>>,
+    indices: Option<Box<ahash::HashMap<usize, usize>>>,
+}
+
+impl ResourceMatches {
+    pub(crate) fn new() -> Self {
+        Self {
+            list: Vec::new(),
+            indices: None,
+        }
+    }
+
+    pub(crate) fn from_vec(mut list: Vec<Weak<Resource>>) -> Self {
+        if list.len() > SMALL_MATCHES_THRESHOLD {
+            let mut indices = ahash::HashMap::default();
+            indices.reserve(list.len());
+            let mut write = 0;
+            for read in 0..list.len() {
+                let ptr = list[read].as_ptr() as usize;
+                if let std::collections::hash_map::Entry::Vacant(entry) = indices.entry(ptr) {
+                    entry.insert(write);
+                    if write != read {
+                        list.swap(write, read);
+                    }
+                    write += 1;
+                }
+            }
+            list.truncate(write);
+            if list.len() <= SMALL_MATCHES_THRESHOLD {
+                return Self {
+                    list,
+                    indices: None,
+                };
+            }
+            Self {
+                list,
+                indices: Some(Box::new(indices)),
+            }
+        } else {
+            let mut write = 0;
+            for read in 0..list.len() {
+                let ptr = list[read].as_ptr() as usize;
+                if !list[..write].iter().any(|w| w.as_ptr() as usize == ptr) {
+                    if write != read {
+                        list.swap(write, read);
+                    }
+                    write += 1;
+                }
+            }
+            list.truncate(write);
+            Self {
+                list,
+                indices: None,
+            }
+        }
+    }
+
+    pub(crate) fn push(&mut self, res: Weak<Resource>) {
+        let ptr = res.as_ptr() as usize;
+        if let Some(indices) = self.indices.as_mut() {
+            if let std::collections::hash_map::Entry::Vacant(entry) = indices.entry(ptr) {
+                let idx = self.list.len();
+                self.list.push(res);
+                entry.insert(idx);
+            }
+        } else {
+            if self.list.iter().any(|w| w.as_ptr() as usize == ptr) {
+                return;
+            }
+            self.list.push(res);
+            if self.list.len() > SMALL_MATCHES_THRESHOLD {
+                let mut indices = ahash::HashMap::default();
+                indices.reserve(self.list.len());
+                for (i, w) in self.list.iter().enumerate() {
+                    indices.insert(w.as_ptr() as usize, i);
+                }
+                self.indices = Some(Box::new(indices));
+            }
+        }
+    }
+
+    pub(crate) fn remove(&mut self, res: &Arc<Resource>) -> bool {
+        let ptr = Arc::as_ptr(res) as usize;
+        if let Some(indices) = self.indices.as_mut() {
+            let Some(idx) = indices.remove(&ptr) else {
+                return false;
+            };
+            self.list.swap_remove(idx);
+            if idx < self.list.len() {
+                let moved_ptr = self.list[idx].as_ptr() as usize;
+                indices.insert(moved_ptr, idx);
+            }
+            if self.list.len() <= SHRINK_MATCHES_THRESHOLD {
+                self.indices = None;
+                self.list.shrink_to_fit();
+            }
+            true
+        } else if let Some(idx) = self.list.iter().position(|w| w.as_ptr() as usize == ptr) {
+            self.list.swap_remove(idx);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn contains(&self, other: &Resource) -> bool {
+        let ptr = (other as *const Resource) as usize;
+        if let Some(indices) = self.indices.as_ref() {
+            indices
+                .get(&ptr)
+                .and_then(|&idx| self.list.get(idx))
+                .is_some_and(|w| w.strong_count() > 0)
+        } else {
+            self.list
+                .iter()
+                .any(|w| w.as_ptr() as usize == ptr && w.strong_count() > 0)
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_indexed(&self) -> bool {
+        self.indices.is_some()
+    }
+}
+
+impl Deref for ResourceMatches {
+    type Target = [Weak<Resource>];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.list
+    }
+}
+
+impl<'a> IntoIterator for &'a ResourceMatches {
+    type Item = &'a Weak<Resource>;
+    type IntoIter = std::slice::Iter<'a, Weak<Resource>>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.list.iter()
+    }
+}
+
+impl<'a> From<&'a ResourceMatches> for Cow<'a, [Weak<Resource>]> {
+    #[inline]
+    fn from(matches: &'a ResourceMatches) -> Self {
+        Cow::Borrowed(matches.list.as_slice())
+    }
+}
+
 pub(crate) struct ResourceContext {
-    pub(crate) matches: Vec<Weak<Resource>>,
+    pub(crate) matches: ResourceMatches,
     pub(crate) hats: RegionMap<HatResourceContext>,
     pub(crate) data_routes: RwLock<DataRoutes>,
     #[cfg(feature = "stats")]
@@ -332,7 +491,7 @@ pub(crate) struct ResourceContext {
 impl ResourceContext {
     pub(crate) fn new(hat: RegionMap<HatResourceContext>) -> ResourceContext {
         ResourceContext {
-            matches: Vec::new(),
+            matches: ResourceMatches::new(),
             hats: hat,
             data_routes: Default::default(),
             #[cfg(feature = "stats")]
@@ -496,11 +655,9 @@ impl Resource {
         // For now, this is an invariant worth checking in debug mode, until we are confident it always holds.
         debug_assert!(self.ctx.is_some());
 
-        self.ctx.as_ref().is_some_and(|ctx| {
-            ctx.matches
-                .iter()
-                .any(|m| m.upgrade().is_some_and(|m| &*m == other))
-        })
+        self.ctx
+            .as_ref()
+            .is_some_and(|ctx| ctx.matches.contains(other))
     }
 
     pub fn nonwild_prefix(res: &Arc<Resource>) -> (Option<Arc<Resource>>, String) {
@@ -541,13 +698,12 @@ impl Resource {
                 // consider only childless resource held by only one external object (+ 1 strong count for resclone, + 1 strong count for res.parent to a total of 3 )
                 tracing::debug!("Unregister resource {}", res.expr());
                 if let Some(context) = mutres.ctx.as_mut() {
-                    for match_ in &mut context.matches {
+                    for match_ in &context.matches {
                         let mut match_ = match_.upgrade().unwrap();
                         if !Arc::ptr_eq(&match_, res) {
                             let mutmatch = get_mut_unchecked(&mut match_);
                             if let Some(ctx) = mutmatch.ctx.as_mut() {
-                                ctx.matches
-                                    .retain(|x| !Arc::ptr_eq(&x.upgrade().unwrap(), res));
+                                ctx.matches.remove(res);
                             }
                         }
                     }
@@ -900,12 +1056,14 @@ impl Resource {
         if res.ctx.is_some() {
             for match_ in &matches {
                 let mut match_ = match_.upgrade().unwrap();
-                get_mut_unchecked(&mut match_)
-                    .context_mut()
-                    .matches
-                    .push(Arc::downgrade(res));
+                if !Arc::ptr_eq(&match_, res) {
+                    get_mut_unchecked(&mut match_)
+                        .context_mut()
+                        .matches
+                        .push(Arc::downgrade(res));
+                }
             }
-            get_mut_unchecked(res).context_mut().matches = matches;
+            get_mut_unchecked(res).context_mut().matches = ResourceMatches::from_vec(matches);
         } else {
             tracing::error!("Call match_resource() on context less res {}", res.expr());
         }
@@ -1094,7 +1252,16 @@ pub(crate) fn register_expr_interest(
 
 #[cfg(test)]
 mod tests {
-    use super::Resource;
+    use std::sync::Arc;
+
+    use super::{Resource, ResourceMatches, SHRINK_MATCHES_THRESHOLD, SMALL_MATCHES_THRESHOLD};
+
+    fn make_dummy_resources(count: usize) -> Vec<Arc<Resource>> {
+        let root = Resource::root();
+        (0..count)
+            .map(|i| Arc::new(Resource::new(&root, &format!("/r{i}"), None)))
+            .collect()
+    }
 
     #[test]
     fn split_first_chunk() {
@@ -1115,5 +1282,88 @@ mod tests {
             Resource::split_first_chunk("/\u{232}/\u{1F600}"),
             Some(("/\u{232}", "/\u{1F600}"))
         );
+    }
+
+    #[test]
+    fn resource_matches_transitions_and_removes() {
+        let resources = make_dummy_resources(SMALL_MATCHES_THRESHOLD + 8);
+        let mut matches = ResourceMatches::new();
+
+        for r in &resources[..SMALL_MATCHES_THRESHOLD] {
+            matches.push(Arc::downgrade(r));
+        }
+        assert_eq!(matches.len(), SMALL_MATCHES_THRESHOLD);
+        assert!(!matches.is_indexed());
+
+        // Duplicate push in small mode is a no-op and does not trigger promotion.
+        matches.push(Arc::downgrade(&resources[0]));
+        assert_eq!(matches.len(), SMALL_MATCHES_THRESHOLD);
+        assert!(!matches.is_indexed());
+
+        // Crossing threshold builds the pointer index.
+        for r in &resources[SMALL_MATCHES_THRESHOLD..] {
+            matches.push(Arc::downgrade(r));
+        }
+        assert_eq!(matches.len(), resources.len());
+        assert!(matches.is_indexed());
+
+        // Duplicate push in indexed mode is a no-op.
+        matches.push(Arc::downgrade(&resources[5]));
+        assert_eq!(matches.len(), resources.len());
+
+        // Removing first, middle, and last elements keeps swap_remove indices consistent.
+        assert!(matches.remove(&resources[0]));
+        assert!(!matches.remove(&resources[0]));
+        assert!(!matches.contains(&resources[0]));
+        assert!(matches.remove(&resources[resources.len() / 2]));
+        assert!(matches.remove(resources.last().unwrap()));
+        for (i, r) in resources.iter().enumerate() {
+            let expected = i != 0 && i != resources.len() / 2 && i != resources.len() - 1;
+            assert_eq!(matches.contains(r), expected);
+        }
+
+        // Removing down to the shrink threshold drops the index.
+        for r in &resources {
+            if matches.len() <= SHRINK_MATCHES_THRESHOLD {
+                break;
+            }
+            matches.remove(r);
+        }
+        assert_eq!(matches.len(), SHRINK_MATCHES_THRESHOLD);
+        assert!(!matches.is_indexed());
+
+        // Remaining items are still found and removable in small mode.
+        let remaining: Vec<_> = matches.iter().map(|w| w.upgrade().unwrap()).collect();
+        for r in &remaining {
+            assert!(matches.contains(r));
+            assert!(matches.remove(r));
+            assert!(!matches.contains(r));
+        }
+        assert!(matches.is_empty());
+    }
+
+    #[test]
+    fn resource_matches_from_vec_deduplicates() {
+        let resources = make_dummy_resources(SMALL_MATCHES_THRESHOLD + 4);
+        let mut raw = Vec::new();
+        for r in &resources {
+            raw.push(Arc::downgrade(r));
+            raw.push(Arc::downgrade(r));
+        }
+        let matches = ResourceMatches::from_vec(raw);
+        assert_eq!(matches.len(), resources.len());
+        assert!(matches.is_indexed());
+        for r in &resources {
+            assert!(matches.contains(r));
+        }
+
+        // Small input with duplicates stays unindexed after deduplication.
+        let small = ResourceMatches::from_vec(vec![
+            Arc::downgrade(&resources[0]),
+            Arc::downgrade(&resources[0]),
+            Arc::downgrade(&resources[1]),
+        ]);
+        assert_eq!(small.len(), 2);
+        assert!(!small.is_indexed());
     }
 }

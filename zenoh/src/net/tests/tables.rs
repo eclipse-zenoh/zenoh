@@ -1084,3 +1084,51 @@ fn big_key_expr() {
     res.get_best_key("/a", face.state.id + 1);
     Resource::get_matches(&face.tables.tables.read().unwrap().data, &key_expr);
 }
+
+#[test]
+fn resource_clean_many_wildcard_matches_test() {
+    let router = new_router();
+    let tables = router.tables.clone();
+    let primitives = Arc::new(DummyPrimitives {});
+
+    let sub_face = router.new_session(primitives.clone());
+    sub_face.declare_subscriber(
+        0,
+        &WireExpr::from("demo/**"),
+        &SubscriberInfo,
+        NodeId::default(),
+        &mut |p, m| {
+            m.with_mut(|m| {
+                p.send_declare(m);
+            })
+        },
+    );
+
+    let peer_face = router.new_session(primitives);
+    const N: usize = 5_000;
+    for i in 0..N {
+        let ke = format!("demo/{i}");
+        register_expr(
+            &tables,
+            &mut peer_face.state.clone(),
+            (i + 1) as ExprId,
+            &WireExpr::from(ke.as_str()),
+        );
+    }
+
+    let root = zread!(tables.tables).data._get_root().clone();
+    let wildcard = Resource::get_resource(&root, "demo/**").unwrap();
+    assert_eq!(wildcard.context().matches.len(), N + 1);
+    assert!(wildcard.context().matches.is_indexed());
+    let sample_leaf = Resource::get_resource(&root, "demo/2500").unwrap();
+    assert!(wildcard.matches(&sample_leaf));
+    drop(sample_leaf);
+
+    peer_face.send_close();
+
+    assert_eq!(wildcard.context().matches.len(), 1);
+    assert!(!wildcard.context().matches.is_indexed());
+    assert!(Resource::get_resource(&root, "demo/0").is_none());
+    assert!(Resource::get_resource(&root, "demo/2500").is_none());
+    assert!(wildcard.matches(&wildcard));
+}
