@@ -121,6 +121,7 @@ impl InterestState {
                     ctx.queryable_interest_finalized = false;
                 }
             }
+            res.remove_face_ctx_if_empty(self.face);
         }
     }
 }
@@ -744,6 +745,7 @@ impl Primitives for Face {
         let hats = &mut tables.hats;
         let region = self.state.region;
         let src_fid = ctx.src_face.id;
+        let mut released = vec![];
 
         let UnregisterFaceEntitiesResult {
             removed_subscribers,
@@ -763,11 +765,10 @@ impl Primitives for Face {
                 for hat in hats.values_mut() {
                     hat.unpropagate_subscriber(ctx.reborrow(), res.clone());
                 }
-                get_mut_unchecked(&mut res).face_ctxs.remove(&src_fid);
-                Resource::clean(&mut res);
             } else if let [last_owner] = &mut *remaining {
                 last_owner.unpropagate_last_non_owned_subscriber(ctx.reborrow(), res.clone())
             }
+            released.push(res);
         }
 
         for mut res in removed_queryables {
@@ -786,8 +787,6 @@ impl Primitives for Face {
                     for hat in hats.values_mut() {
                         hat.unpropagate_queryable(ctx.reborrow(), res.clone());
                     }
-                    get_mut_unchecked(&mut res).face_ctxs.remove(&src_fid);
-                    Resource::clean(&mut res);
                 }
                 [(last_owner, _)] if last_owner != &region => hats[last_owner]
                     .unpropagate_last_non_owned_queryable(ctx.reborrow(), res.clone()),
@@ -802,9 +801,10 @@ impl Primitives for Face {
                     }
                 }
             }
+            released.push(res);
         }
 
-        for mut res in removed_tokens {
+        for res in removed_tokens {
             let mut remaining = hats
                 .values_mut()
                 .filter(|hat| hat.remote_tokens_of(ctx.tables, &res))
@@ -814,31 +814,28 @@ impl Primitives for Face {
                 for hat in hats.values_mut() {
                     hat.unpropagate_token(ctx.reborrow(), res.clone());
                 }
-                get_mut_unchecked(&mut res).face_ctxs.remove(&src_fid);
-                Resource::clean(&mut res);
             } else if let [last_owner] = &mut *remaining {
                 last_owner.unpropagate_last_non_owned_token(ctx.reborrow(), res.clone())
             }
+            released.push(res);
         }
 
-        for res in get_mut_unchecked(ctx.src_face).remote_mappings.values_mut() {
-            get_mut_unchecked(res).face_ctxs.remove(&src_fid);
-            Resource::clean(res);
-        }
-        get_mut_unchecked(ctx.src_face).remote_mappings.clear();
+        {
+            let face = get_mut_unchecked(ctx.src_face);
+            released.extend(face.remote_mappings.values().cloned());
+            face.remote_mappings.clear();
 
-        for res in get_mut_unchecked(ctx.src_face).local_mappings.values_mut() {
-            get_mut_unchecked(res).face_ctxs.remove(&src_fid);
-            Resource::clean(res);
-        }
-        get_mut_unchecked(ctx.src_face).local_mappings.clear();
+            released.extend(face.local_mappings.values().cloned());
+            face.local_mappings.clear();
 
-        for interest in get_mut_unchecked(ctx.src_face).local_interests.values_mut() {
-            if let Some(mut res) = interest.res.take() {
-                Resource::clean(&mut res);
-            }
+            released.extend(
+                face.local_interests
+                    .drain()
+                    .filter_map(|(_, interest)| interest.res),
+            );
+
+            released.extend(face.remote_key_interests.drain().filter_map(|(_, res)| res));
         }
-        get_mut_unchecked(ctx.src_face).local_interests.clear();
 
         hats[region].close_face(ctx);
         // Routes cached while the face was open may target it although it declared no matching
@@ -847,6 +844,12 @@ impl Primitives for Face {
         hats[region].disable_all_routes(&mut tables.data);
 
         tables.data.faces.remove(&src_fid);
+
+        released.sort_by_key(|res| std::cmp::Reverse(res.expr().len()));
+        for mut res in released {
+            get_mut_unchecked(&mut res).face_ctxs.remove(&src_fid);
+            Resource::clean(&mut res);
+        }
 
         drop(wtables);
         drop(ctrl_lock);

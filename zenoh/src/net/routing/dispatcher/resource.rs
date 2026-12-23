@@ -210,6 +210,16 @@ impl FaceContext {
             e_interceptor_cache: InterceptorCache::empty(),
         }
     }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.local_expr_id.is_none()
+            && self.remote_expr_id.is_none()
+            && self.subs.is_none()
+            && self.qabl.is_none()
+            && !self.token
+            && !self.subscriber_interest_finalized
+            && !self.queryable_interest_finalized
+    }
 }
 
 /// Global version number for route computation.
@@ -529,6 +539,19 @@ impl Resource {
             ctx: None,
             face_ctxs: IntHashMap::new(),
         })
+    }
+
+    pub(crate) fn remove_face_ctx_if_empty(&mut self, face_id: FaceId) -> bool {
+        if self
+            .face_ctxs
+            .get(&face_id)
+            .is_some_and(|ctx| ctx.is_empty())
+        {
+            self.face_ctxs.remove(&face_id);
+            true
+        } else {
+            false
+        }
     }
 
     #[tracing::instrument(level = "trace")]
@@ -1030,7 +1053,10 @@ pub(crate) fn unregister_expr(tables: &TablesLock, face: &mut Arc<FaceState>, ex
             }
             hats[region].disable_data_routes(&mut res);
             hats[region].disable_query_routes(&mut res);
-            face.update_interceptors_caches(&mut res);
+            get_mut_unchecked(&mut res).remove_face_ctx_if_empty(face.id);
+            if res.face_ctxs.contains_key(&face.id) {
+                face.update_interceptors_caches(&mut res);
+            }
             Resource::clean(&mut res);
         }
         None => tracing::error!("{} Undeclare unknown resource!", face),
