@@ -175,10 +175,18 @@ impl HatBaseTrait for Hat {
             }
         };
 
-        hat_face.remote_interests.clear();
         hat_face.local_subs.clear();
         hat_face.local_qabls.clear();
         hat_face.local_tokens.clear();
+        let mut remote_interests = hat_face
+            .remote_interests
+            .drain()
+            .filter_map(|(_, interest)| interest.res)
+            .collect::<Vec<_>>();
+        remote_interests.sort_by_key(|res| std::cmp::Reverse(res.expr().len()));
+        for mut res in remote_interests {
+            Resource::clean(&mut res);
+        }
     }
 
     fn handle_oam(

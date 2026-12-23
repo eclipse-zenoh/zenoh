@@ -134,67 +134,78 @@ impl Face {
                 send_declare,
             };
 
-            match tables.hats[region].unregister_queryable(ctx.reborrow(), id, res.clone(), node_id)
-            {
-                UnregisterEntityResult::Noop => {} // ¯\_(ツ)_/¯
-                UnregisterEntityResult::DisableRoutes { mut res } => {
-                    tables.hats[region].disable_query_routes(&mut res);
-                }
-                UnregisterEntityResult::InfoUpdate { mut res } => {
-                    tables.hats[region].disable_query_routes(&mut res);
+            let res =
+                match tables.hats[region].unregister_queryable(ctx.reborrow(), id, res, node_id) {
+                    UnregisterEntityResult::Noop => None, // ¯\_(ツ)_/¯
+                    UnregisterEntityResult::DisableRoutes { mut res } => {
+                        tables.hats[region].disable_query_routes(&mut res);
+                        Some(res)
+                    }
+                    UnregisterEntityResult::InfoUpdate { mut res } => {
+                        tables.hats[region].disable_query_routes(&mut res);
 
-                    for dst in tables.hats.regions().collect_vec() {
-                        let other_info = tables
+                        for dst in tables.hats.regions().collect_vec() {
+                            let other_info = tables
+                                .hats
+                                .values()
+                                .filter(|hat| hat.region() != dst)
+                                .filter_map(|hat| hat.remote_queryables_of(ctx.tables, &res))
+                                .reduce(merge_qabl_infos);
+
+                            tables.hats[dst].propagate_queryable(
+                                ctx.reborrow(),
+                                res.clone(),
+                                other_info,
+                            );
+                        }
+                        Some(res)
+                    }
+                    UnregisterEntityResult::LastUnregistered { mut res } => {
+                        tables.hats[region].disable_query_routes(&mut res);
+
+                        let remainder = tables
                             .hats
                             .values()
-                            .filter(|hat| hat.region() != dst)
-                            .filter_map(|hat| hat.remote_queryables_of(ctx.tables, &res))
-                            .reduce(merge_qabl_infos);
+                            .filter_map(|hat| {
+                                (hat.region() != region)
+                                    .then(|| hat.remote_queryables_of(ctx.tables, &res))
+                                    .flatten()
+                                    .map(|info| (hat.region(), info))
+                            })
+                            .collect_vec();
 
-                        tables.hats[dst].propagate_queryable(
-                            ctx.reborrow(),
-                            res.clone(),
-                            other_info,
-                        );
-                    }
-                }
-                UnregisterEntityResult::LastUnregistered { mut res } => {
-                    tables.hats[region].disable_query_routes(&mut res);
-
-                    let remainder = tables
-                        .hats
-                        .values()
-                        .filter_map(|hat| {
-                            (hat.region() != region)
-                                .then(|| hat.remote_queryables_of(ctx.tables, &res))
-                                .flatten()
-                                .map(|info| (hat.region(), info))
-                        })
-                        .collect_vec();
-
-                    match &*remainder {
-                        [] => {
-                            for hat in tables.hats.values_mut() {
-                                hat.unpropagate_queryable(ctx.reborrow(), res.clone());
+                        match &*remainder {
+                            [] => {
+                                for hat in tables.hats.values_mut() {
+                                    hat.unpropagate_queryable(ctx.reborrow(), res.clone());
+                                }
                             }
-                            Resource::clean(&mut res);
-                        }
-                        [(last_owner, _)] => tables.hats[last_owner]
-                            .unpropagate_last_non_owned_queryable(ctx, res.clone()),
-                        _ => {
-                            for hat in tables.hats.values_mut() {
-                                let other_info = remainder
-                                    .iter()
-                                    .filter_map(|(region, info)| {
-                                        (region != &hat.region()).then_some(*info)
-                                    })
-                                    .reduce(merge_qabl_infos);
+                            [(last_owner, _)] => tables.hats[last_owner]
+                                .unpropagate_last_non_owned_queryable(ctx, res.clone()),
+                            _ => {
+                                for hat in tables.hats.values_mut() {
+                                    let other_info = remainder
+                                        .iter()
+                                        .filter_map(|(region, info)| {
+                                            (region != &hat.region()).then_some(*info)
+                                        })
+                                        .reduce(merge_qabl_infos);
 
-                                hat.propagate_queryable(ctx.reborrow(), res.clone(), other_info);
+                                    hat.propagate_queryable(
+                                        ctx.reborrow(),
+                                        res.clone(),
+                                        other_info,
+                                    );
+                                }
                             }
                         }
+                        Some(res)
                     }
-                }
+                };
+
+            if let Some(mut res) = res {
+                get_mut_unchecked(&mut res).remove_face_ctx_if_empty(self.state.id);
+                Resource::clean(&mut res);
             }
         });
     }

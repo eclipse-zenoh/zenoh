@@ -13,15 +13,21 @@
 //
 use std::sync::Arc;
 
+use arc_swap::ArcSwapOption;
 use zenoh_config::Config;
 use zenoh_core::zlock;
 use zenoh_protocol::{
-    core::{key_expr::keyexpr, ExprId, Region, Reliability, WhatAmI, WireExpr, EMPTY_EXPR_ID},
+    core::{
+        key_expr::keyexpr, Bound, ExprId, Region, Reliability, WhatAmI, WireExpr, ZenohIdProto,
+        EMPTY_EXPR_ID,
+    },
     network::{
-        declare::queryable::ext::QueryableInfoType,
+        declare::{common::ext::WireExprType, queryable::ext::QueryableInfoType},
         ext::{self, NodeIdType},
+        interest::{InterestMode, InterestOptions},
         request::ext::QueryTarget,
-        Declare, DeclareBody, DeclareKeyExpr, Mapping, Push, Request, Response, UndeclareKeyExpr,
+        Declare, DeclareBody, DeclareKeyExpr, Interest, Mapping, Push, Request, Response,
+        UndeclareKeyExpr,
     },
     zenoh::{PushBody, Put, RequestBody, ResponseBody},
 };
@@ -32,12 +38,14 @@ use crate::{
         primitives::{DummyPrimitives, EPrimitives, Primitives},
         routing::{
             dispatcher::{
-                face::{Face, FaceState},
+                face::{Face, FaceState, FaceStateBuilder, InterestState},
                 pubsub::SubscriberInfo,
-                queries::route_send_response,
+                queries::{route_send_response, route_send_response_final},
+                resource::FaceContext,
                 tables::TablesData,
             },
             gateway::*,
+            interceptor::InterceptorsChain,
             RoutingContext,
         },
     },
@@ -1083,4 +1091,693 @@ fn big_key_expr() {
     root.get_best_key(&key_expr, face.state.id);
     res.get_best_key("/a", face.state.id + 1);
     Resource::get_matches(&face.tables.tables.read().unwrap().data, &key_expr);
+}
+
+fn new_gateway_with_south_clients() -> Gateway {
+    let mut config = Config::default().expanded();
+    config.set_mode(Some(WhatAmI::Client)).unwrap();
+    GatewayBuilder::new(&config)
+        .subregions(vec![Region::Local, Region::default_south(WhatAmI::Client)])
+        .build()
+        .unwrap()
+}
+
+fn new_south_client_face(gateway: &Gateway) -> Arc<Face> {
+    let _ctrl_lock = zlock!(gateway.tables.ctrl_lock);
+    let mut wtables = zwrite!(gateway.tables.tables);
+    let tables = &mut *wtables;
+
+    let fid = tables.data.new_face_id();
+    let zid = ZenohIdProto::default();
+    let region = Region::default_south(WhatAmI::Client);
+    let builder = FaceStateBuilder::new(
+        fid,
+        zid,
+        region,
+        Bound::North,
+        Arc::new(DummyPrimitives),
+        tables.hats.map_ref(|hat| hat.new_face()),
+    )
+    .whatami(WhatAmI::Client);
+
+    #[cfg(feature = "stats")]
+    let builder = builder.stats(tables.data.stats.unicast_transport_stats(
+        zid,
+        WhatAmI::Client,
+        None,
+    ));
+
+    let state = Arc::new(builder.build());
+    tables.data.faces.insert(fid, state.clone());
+
+    Arc::new(Face {
+        tables: gateway.tables.clone(),
+        state,
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn shared_entity_face_ctx_cleaned_on_close_and_undeclare_test() {
+    let peer = new_gateway_with_south_clients();
+    let tables = peer.tables.clone();
+    let send_declare = &mut |p: &Arc<dyn EPrimitives + Send + Sync>, m: RoutingContext<Declare>| {
+        m.with_mut(|m| {
+            p.send_declare(m);
+        })
+    };
+
+    let local_face = peer.new_session(Arc::new(DummyPrimitives));
+    let qinfo = QueryableInfoType {
+        complete: true,
+        distance: 0,
+    };
+
+    local_face.declare_subscriber(
+        1,
+        &"test/*/presence".into(),
+        &SubscriberInfo,
+        NodeId::default(),
+        send_declare,
+    );
+    local_face.declare_queryable(
+        1,
+        &"test/*/qabl".into(),
+        &qinfo,
+        NodeId::default(),
+        send_declare,
+    );
+    local_face.declare_token(
+        1,
+        &"test/*/token".into(),
+        NodeId::default(),
+        None,
+        send_declare,
+    );
+    register_expr(
+        &tables,
+        &mut local_face.state.clone(),
+        1,
+        &"test/shared/key".into(),
+    );
+    register_expr(
+        &tables,
+        &mut local_face.state.clone(),
+        2,
+        &"test/a/presence".into(),
+    );
+    register_expr(
+        &tables,
+        &mut local_face.state.clone(),
+        3,
+        &"test/a/qabl".into(),
+    );
+
+    // Cover both cross-region (south client vs local) and same-region (local vs local) faces,
+    // and both undeclare-then-close and close-without-undeclare paths.
+    for same_region in [false, true] {
+        for undeclare_first in [false, true] {
+            let client = if same_region {
+                peer.new_session(Arc::new(DummyPrimitives))
+            } else {
+                new_south_client_face(&peer)
+            };
+            let client_fid = client.state.id;
+            let weak_state = Arc::downgrade(&client.state);
+
+            client.declare_subscriber(
+                10,
+                &"test/*/presence".into(),
+                &SubscriberInfo,
+                NodeId::default(),
+                send_declare,
+            );
+            client.declare_queryable(
+                11,
+                &"test/*/qabl".into(),
+                &qinfo,
+                NodeId::default(),
+                send_declare,
+            );
+            client.declare_token(
+                12,
+                &"test/*/token".into(),
+                NodeId::default(),
+                None,
+                send_declare,
+            );
+            register_expr(
+                &tables,
+                &mut client.state.clone(),
+                13,
+                &"test/shared/key".into(),
+            );
+
+            // Populate cached data and query routes so the test also verifies route invalidation
+            // drops references to the departing face.
+            route_data(
+                &tables,
+                &local_face.state,
+                &mut Push {
+                    wire_expr: WireExpr::from(2),
+                    ..Put::default().into()
+                },
+                Reliability::Reliable,
+                true,
+            );
+            local_face.route_query(&mut Request {
+                id: 1,
+                wire_expr: WireExpr::from(3),
+                payload: RequestBody::Query(zenoh_protocol::zenoh::query::Query::default()),
+                ext_qos: zenoh_protocol::network::request::ext::QoSType::default(),
+                ext_tstamp: None,
+                ext_nodeid: NodeIdType::DEFAULT,
+                ext_target: QueryTarget::All,
+                ext_budget: None,
+                ext_timeout: None,
+                ext_ts_stack: None,
+            });
+            route_send_response_final(&tables, &mut client.state.clone(), 1);
+            route_send_response_final(&tables, &mut local_face.state.clone(), 1);
+
+            if undeclare_first {
+                client.undeclare_subscriber(
+                    10,
+                    &WireExpr::empty(),
+                    NodeId::default(),
+                    send_declare,
+                );
+                client.undeclare_queryable(11, &WireExpr::empty(), NodeId::default(), send_declare);
+                client.undeclare_token(12, &WireExprType::null(), NodeId::default(), send_declare);
+                unregister_expr(&tables, &mut client.state.clone(), 13);
+
+                let rtables = zread!(tables.tables);
+                let root = rtables.data._get_root();
+                for expr in [
+                    "test/*/presence",
+                    "test/*/qabl",
+                    "test/*/token",
+                    "test/shared/key",
+                ] {
+                    let res = Resource::get_resource(root, expr).unwrap();
+                    assert!(
+                        !res.face_ctxs.contains_key(&client_fid),
+                        "stale FaceContext left on {expr} after undeclare (same_region={same_region})"
+                    );
+                }
+            }
+
+            client.send_close();
+            drop(client);
+
+            assert!(
+                weak_state.upgrade().is_none(),
+                "FaceState leaked after close (same_region={same_region}, undeclare_first={undeclare_first})"
+            );
+        }
+    }
+
+    local_face.send_close();
+}
+
+#[test]
+fn nested_resources_cleaned_on_close_test() {
+    let peer = new_gateway_with_south_clients();
+    let tables = peer.tables.clone();
+    let send_declare = &mut |p: &Arc<dyn EPrimitives + Send + Sync>, m: RoutingContext<Declare>| {
+        m.with_mut(|m| {
+            p.send_declare(m);
+        })
+    };
+
+    let qinfo = QueryableInfoType {
+        complete: true,
+        distance: 0,
+    };
+
+    for (round, (undeclare_first, parent_first)) in
+        [(false, true), (true, true), (false, false), (true, false)]
+            .into_iter()
+            .enumerate()
+    {
+        let client = new_south_client_face(&peer);
+        let weak_state = Arc::downgrade(&client.state);
+
+        let prefix = format!("test/client{round}");
+        let req = format!("{prefix}/req");
+        let items = format!("{prefix}/req/items");
+        let leaf = format!("{prefix}/req/items/leaf");
+
+        let (id_req, id_items, id_leaf) = if parent_first { (1, 2, 3) } else { (3, 2, 1) };
+        register_expr(
+            &tables,
+            &mut client.state.clone(),
+            id_req,
+            &req.as_str().into(),
+        );
+        register_expr(
+            &tables,
+            &mut client.state.clone(),
+            id_items,
+            &items.as_str().into(),
+        );
+        register_expr(
+            &tables,
+            &mut client.state.clone(),
+            id_leaf,
+            &leaf.as_str().into(),
+        );
+
+        client.declare_queryable(
+            1,
+            &WireExpr::from(id_req),
+            &qinfo,
+            NodeId::default(),
+            send_declare,
+        );
+        client.declare_queryable(
+            2,
+            &WireExpr::from(id_items),
+            &qinfo,
+            NodeId::default(),
+            send_declare,
+        );
+        client.declare_queryable(
+            3,
+            &WireExpr::from(id_leaf),
+            &qinfo,
+            NodeId::default(),
+            send_declare,
+        );
+
+        let get_weak = |key: &str| {
+            Arc::downgrade(
+                &Resource::get_resource(zread!(tables.tables).data._get_root(), key).unwrap(),
+            )
+        };
+        let weak_prefix = get_weak(&prefix);
+        let weak_req = get_weak(&req);
+        let weak_items = get_weak(&items);
+        let weak_leaf = get_weak(&leaf);
+
+        if undeclare_first {
+            client.undeclare_queryable(1, &WireExpr::empty(), NodeId::default(), send_declare);
+            client.undeclare_queryable(2, &WireExpr::empty(), NodeId::default(), send_declare);
+            client.undeclare_queryable(3, &WireExpr::empty(), NodeId::default(), send_declare);
+        }
+
+        client.send_close();
+        drop(client);
+
+        assert!(
+            weak_state.upgrade().is_none(),
+            "FaceState leaked in round {round} (undeclare_first={undeclare_first}, parent_first={parent_first})"
+        );
+        assert!(
+            weak_leaf.upgrade().is_none(),
+            "leaf resource leaked in round {round} (undeclare_first={undeclare_first}, parent_first={parent_first})"
+        );
+        assert!(
+            weak_items.upgrade().is_none(),
+            "items resource leaked in round {round} (undeclare_first={undeclare_first}, parent_first={parent_first})"
+        );
+        assert!(
+            weak_req.upgrade().is_none(),
+            "req resource leaked in round {round} (undeclare_first={undeclare_first}, parent_first={parent_first})"
+        );
+        assert!(
+            weak_prefix.upgrade().is_none(),
+            "prefix resource leaked in round {round} (undeclare_first={undeclare_first}, parent_first={parent_first})"
+        );
+    }
+
+    assert!(
+        zread!(tables.tables).data._get_root().children.is_empty(),
+        "root resource tree should be empty after all client sessions close"
+    );
+}
+
+fn new_peer_gateway() -> Gateway {
+    let mut config = Config::default().expanded();
+    config.set_mode(Some(WhatAmI::Peer)).unwrap();
+    let gw = GatewayBuilder::new(&config).build().unwrap();
+    {
+        let mut wtables = zwrite!(gw.tables.tables);
+        if let Some(peer_hat) = wtables.hats[Region::North]
+            .as_any_mut()
+            .downcast_mut::<crate::net::routing::hat::peer::Hat>()
+        {
+            *peer_hat = crate::net::routing::hat::peer::Hat::Gossip { gossip: None };
+        }
+    }
+    gw
+}
+
+fn new_peer_face(gateway: &Gateway, with_interceptor: bool) -> Arc<Face> {
+    let _ctrl_lock = zlock!(gateway.tables.ctrl_lock);
+    let mut wtables = zwrite!(gateway.tables.tables);
+    let tables = &mut *wtables;
+
+    let fid = tables.data.new_face_id();
+    let zid = ZenohIdProto::rand();
+    let mut builder = FaceStateBuilder::new(
+        fid,
+        zid,
+        Region::North,
+        Bound::North,
+        Arc::new(DummyPrimitives),
+        tables.hats.map_ref(|hat| hat.new_face()),
+    )
+    .whatami(WhatAmI::Peer);
+
+    if with_interceptor {
+        builder = builder.ingress_interceptors(Arc::new(ArcSwapOption::from_pointee(
+            InterceptorsChain::new(vec![], 1),
+        )));
+    }
+
+    #[cfg(feature = "stats")]
+    let builder = builder.stats(tables.data.stats.unicast_transport_stats(
+        zid,
+        WhatAmI::Peer,
+        None,
+    ));
+
+    let state = Arc::new(builder.build());
+    tables.data.faces.insert(fid, state.clone());
+
+    Arc::new(Face {
+        tables: gateway.tables.clone(),
+        state,
+    })
+}
+
+#[test]
+fn peer_hat_shared_queryable_and_interest_cleanup_test() {
+    let gw = new_peer_gateway();
+    let tables = gw.tables.clone();
+    let send_declare = &mut |p: &Arc<dyn EPrimitives + Send + Sync>, m: RoutingContext<Declare>| {
+        m.with_mut(|m| {
+            p.send_declare(m);
+        })
+    };
+    let qinfo = QueryableInfoType {
+        complete: true,
+        distance: 0,
+    };
+
+    let peer_a = new_peer_face(&gw, false);
+    let peer_b = new_peer_face(&gw, false);
+    let peer_b_fid = peer_b.state.id;
+    let weak_peer_b = Arc::downgrade(&peer_b.state);
+
+    // Both peers declare the same queryable; peer_b also declares a sole queryable and subscriber,
+    // then undeclares via non-empty WireExpr and closes while peer_a stays alive.
+    peer_a.declare_queryable(
+        1,
+        &"test/peer/qabl".into(),
+        &qinfo,
+        NodeId::default(),
+        send_declare,
+    );
+    peer_b.declare_queryable(
+        2,
+        &"test/peer/qabl".into(),
+        &qinfo,
+        NodeId::default(),
+        send_declare,
+    );
+    peer_b.declare_queryable(
+        4,
+        &"test/peer/sole_qabl".into(),
+        &qinfo,
+        NodeId::default(),
+        send_declare,
+    );
+    peer_b.declare_subscriber(
+        3,
+        &"test/peer/sub".into(),
+        &SubscriberInfo,
+        NodeId::default(),
+        send_declare,
+    );
+
+    // Populate cached query route targeting peer_a and peer_b.
+    let local = gw.new_session(Arc::new(DummyPrimitives));
+    register_expr(
+        &tables,
+        &mut local.state.clone(),
+        1,
+        &"test/peer/qabl".into(),
+    );
+    local.route_query(&mut Request {
+        id: 1,
+        wire_expr: WireExpr::from(1),
+        payload: RequestBody::Query(zenoh_protocol::zenoh::query::Query::default()),
+        ext_qos: zenoh_protocol::network::request::ext::QoSType::default(),
+        ext_tstamp: None,
+        ext_nodeid: NodeIdType::DEFAULT,
+        ext_target: QueryTarget::All,
+        ext_budget: None,
+        ext_timeout: None,
+        ext_ts_stack: None,
+    });
+    route_send_response_final(&tables, &mut peer_a.state.clone(), 1);
+    route_send_response_final(&tables, &mut peer_b.state.clone(), 1);
+
+    // Remote interest registered in hat/peer; closed without interest_final so close_face cleans it.
+    peer_b.send_interest(&mut Interest {
+        id: 7,
+        mode: InterestMode::Future,
+        options: InterestOptions::SUBSCRIBERS,
+        wire_expr: Some("test/peer/interest".into()),
+        ext_qos: Default::default(),
+        ext_tstamp: None,
+        ext_nodeid: NodeIdType::DEFAULT,
+    });
+    let weak_interest_res = Arc::downgrade(
+        &Resource::get_resource(zread!(tables.tables).data._get_root(), "test/peer/interest")
+            .unwrap(),
+    );
+
+    // Undeclare with non-empty WireExpr exercises removing the redundant Arc clone before clean().
+    peer_b.undeclare_queryable(2, &"test/peer/qabl".into(), NodeId::default(), send_declare);
+    peer_b.undeclare_queryable(
+        4,
+        &"test/peer/sole_qabl".into(),
+        NodeId::default(),
+        send_declare,
+    );
+    peer_b.undeclare_subscriber(3, &"test/peer/sub".into(), NodeId::default(), send_declare);
+    {
+        let rtables = zread!(tables.tables);
+        let qres = Resource::get_resource(rtables.data._get_root(), "test/peer/qabl").unwrap();
+        assert!(!qres.face_ctxs.contains_key(&peer_b_fid));
+        assert!(Resource::get_resource(rtables.data._get_root(), "test/peer/sole_qabl").is_none());
+        assert!(Resource::get_resource(rtables.data._get_root(), "test/peer/sub").is_none());
+    }
+
+    peer_b.send_close();
+    drop(peer_b);
+    assert!(
+        weak_peer_b.upgrade().is_none(),
+        "peer FaceState leaked after DisableRoutes undeclare and close"
+    );
+    assert!(
+        weak_interest_res.upgrade().is_none(),
+        "peer remote_interest resource leaked after close_face"
+    );
+
+    peer_a.send_close();
+    local.send_close();
+}
+
+#[test]
+fn interest_final_unset_finalized_and_interceptor_cleanup_test() {
+    let gw = new_gateway_with_south_clients();
+    let tables = gw.tables.clone();
+    let send_declare = &mut |p: &Arc<dyn EPrimitives + Send + Sync>, m: RoutingContext<Declare>| {
+        m.with_mut(|m| {
+            p.send_declare(m);
+        })
+    };
+
+    // 1. Keyexpr-only and subscriber-only interests cleaned on interest_final and on send_close.
+    let client = new_south_client_face(&gw);
+    client.send_interest(&mut Interest {
+        id: 1,
+        mode: InterestMode::Future,
+        options: InterestOptions::KEYEXPRS,
+        wire_expr: Some("test/key_only/final".into()),
+        ext_qos: Default::default(),
+        ext_tstamp: None,
+        ext_nodeid: NodeIdType::DEFAULT,
+    });
+    let weak_key_final = Arc::downgrade(
+        &Resource::get_resource(
+            zread!(tables.tables).data._get_root(),
+            "test/key_only/final",
+        )
+        .unwrap(),
+    );
+    client.send_interest(&mut Interest {
+        id: 1,
+        mode: InterestMode::Final,
+        options: InterestOptions::empty(),
+        wire_expr: None,
+        ext_qos: Default::default(),
+        ext_tstamp: None,
+        ext_nodeid: NodeIdType::DEFAULT,
+    });
+    assert!(
+        weak_key_final.upgrade().is_none(),
+        "keyexpr-only interest resource leaked after interest_final"
+    );
+
+    client.send_interest(&mut Interest {
+        id: 3,
+        mode: InterestMode::Future,
+        options: InterestOptions::SUBSCRIBERS,
+        wire_expr: Some("test/sub_only/final".into()),
+        ext_qos: Default::default(),
+        ext_tstamp: None,
+        ext_nodeid: NodeIdType::DEFAULT,
+    });
+    let weak_sub_final = Arc::downgrade(
+        &Resource::get_resource(
+            zread!(tables.tables).data._get_root(),
+            "test/sub_only/final",
+        )
+        .unwrap(),
+    );
+    client.send_interest(&mut Interest {
+        id: 3,
+        mode: InterestMode::Final,
+        options: InterestOptions::empty(),
+        wire_expr: None,
+        ext_qos: Default::default(),
+        ext_tstamp: None,
+        ext_nodeid: NodeIdType::DEFAULT,
+    });
+    assert!(
+        weak_sub_final.upgrade().is_none(),
+        "subscriber-only interest resource leaked after interest_final"
+    );
+
+    client.send_interest(&mut Interest {
+        id: 2,
+        mode: InterestMode::Future,
+        options: InterestOptions::KEYEXPRS,
+        wire_expr: Some("test/key_only/close".into()),
+        ext_qos: Default::default(),
+        ext_tstamp: None,
+        ext_nodeid: NodeIdType::DEFAULT,
+    });
+    let weak_key_close = Arc::downgrade(
+        &Resource::get_resource(
+            zread!(tables.tables).data._get_root(),
+            "test/key_only/close",
+        )
+        .unwrap(),
+    );
+
+    client.send_interest(&mut Interest {
+        id: 4,
+        mode: InterestMode::Future,
+        options: InterestOptions::SUBSCRIBERS,
+        wire_expr: Some("test/sub_only/close".into()),
+        ext_qos: Default::default(),
+        ext_tstamp: None,
+        ext_nodeid: NodeIdType::DEFAULT,
+    });
+    let weak_sub_close = Arc::downgrade(
+        &Resource::get_resource(
+            zread!(tables.tables).data._get_root(),
+            "test/sub_only/close",
+        )
+        .unwrap(),
+    );
+
+    // 2. InterestState::unset_finalized removes an otherwise empty FaceContext.
+    let finalized_res = {
+        let mut wtables = zwrite!(tables.tables);
+        let mut root = wtables.data._get_root().clone();
+        let mut res = Resource::make_resource(&mut wtables, &mut root, "test/unset/finalized");
+        zenoh_sync::get_mut_unchecked(&mut res).face_ctxs.insert(
+            client.state.id,
+            Arc::new(FaceContext::new(client.state.clone())),
+        );
+        res
+    };
+    let mut istate = InterestState::new(
+        client.state.id,
+        InterestOptions::SUBSCRIBERS,
+        Some(finalized_res.clone()),
+        true,
+    );
+    assert!(
+        finalized_res
+            .face_ctxs
+            .get(&client.state.id)
+            .unwrap()
+            .subscriber_interest_finalized
+    );
+    istate.unset_finalized();
+    assert!(
+        !finalized_res.face_ctxs.contains_key(&client.state.id),
+        "empty FaceContext left after InterestState::unset_finalized"
+    );
+    drop(istate);
+    {
+        let _wtables = zwrite!(tables.tables);
+        let mut res = finalized_res;
+        Resource::clean(&mut res);
+    }
+
+    client.send_close();
+    drop(client);
+    assert!(
+        weak_key_close.upgrade().is_none(),
+        "remote_key_interests resource leaked after send_close"
+    );
+    assert!(
+        weak_sub_close.upgrade().is_none(),
+        "broker remote_interests resource leaked after send_close"
+    );
+
+    // 3. Active interceptor on unregister_expr does not panic after removing empty FaceContext,
+    // and non-empty FaceContext is retained while remote_expr_id is still set.
+    let peer_gw = new_peer_gateway();
+    let peer_tables = peer_gw.tables.clone();
+    let face = new_peer_face(&peer_gw, true);
+    let fid = face.state.id;
+
+    register_expr(
+        &peer_tables,
+        &mut face.state.clone(),
+        42,
+        &"test/kept/expr".into(),
+    );
+    face.declare_subscriber(
+        1,
+        &WireExpr::from(42),
+        &SubscriberInfo,
+        NodeId::default(),
+        send_declare,
+    );
+    face.undeclare_subscriber(1, &WireExpr::from(42), NodeId::default(), send_declare);
+    {
+        let rtables = zread!(peer_tables.tables);
+        let res = Resource::get_resource(rtables.data._get_root(), "test/kept/expr").unwrap();
+        assert!(
+            res.face_ctxs.contains_key(&fid),
+            "FaceContext should stay while remote_expr_id is still registered"
+        );
+    }
+    unregister_expr(&peer_tables, &mut face.state.clone(), 42);
+    assert!(Resource::get_resource(
+        zread!(peer_tables.tables).data._get_root(),
+        "test/kept/expr"
+    )
+    .is_none());
+    face.send_close();
 }
