@@ -140,6 +140,14 @@ impl BatchHeader {
         Self(h)
     }
 
+    #[cfg(feature = "transport_compression")]
+    fn parse(h: u8) -> ZResult<Self> {
+        if h & !Self::COMPRESSION != 0 {
+            return Err(zerror!("Invalid batch header: {h:#04x}").into());
+        }
+        Ok(Self(h))
+    }
+
     const fn as_u8(&self) -> u8 {
         self.0
     }
@@ -456,6 +464,9 @@ impl<TBuffer: BacktrackableReader + Buffer> RBatch<TBuffer> {
         let mut into = (buff)();
         let n = lz4_flex::block::decompress_into(payload, into.as_mut())
             .map_err(|_| zerror!("Decompression error"))?;
+        if n == 0 {
+            return Err(zerror!("Empty decompressed batch").into());
+        }
         let zslice = ZSlice::new(Arc::new(into), 0, n)
             .map_err(|_| zerror!("Invalid decompression buffer length"))?;
         Ok(zslice)
@@ -482,6 +493,9 @@ where
     fn split_uring(&mut self) -> ZResult<Option<BatchHeader>> {
         if self.config.has_header() {
             let h = self.buffer.read_u8()?;
+            #[cfg(feature = "transport_compression")]
+            return Ok(Some(BatchHeader::parse(h)?));
+            #[cfg(not(feature = "transport_compression"))]
             return Ok(Some(BatchHeader(h)));
         }
         Ok(None)
@@ -495,6 +509,7 @@ where
         C: Fn() -> T + Copy,
         T: AsMut<[u8]> + ZSliceBuffer + 'static,
     {
+        #[allow(unused_variables)]
         let h = self.split_uring()?;
 
         #[cfg(feature = "transport_compression")]
@@ -506,6 +521,10 @@ where
                     return Ok(Some(self.apply_decompressed(decompressed)));
                 }
             }
+        }
+
+        if self.buffer.is_empty() {
+            return Err(zerror!("Empty batch").into());
         }
 
         Ok(None)
@@ -537,8 +556,13 @@ impl DecompressUring for RBatch<ZBufReader<'_>> {
 impl RBatch<ZSlice> {
     // Split (length, header, payload) internal buffer slice
     #[inline(always)]
-    fn split<'a>(buffer: &'a [u8], config: &BatchConfig) -> (&'a [u8], &'a [u8], &'a [u8]) {
-        zsplit!(buffer, config.is_streamed, config.has_header())
+    fn split<'a>(buffer: &'a [u8], config: &BatchConfig) -> Option<(&'a [u8], &'a [u8], &'a [u8])> {
+        let prefix_len =
+            usize::from(config.is_streamed) * L_LEN + usize::from(config.has_header()) * H_LEN;
+        if buffer.len() < prefix_len {
+            return None;
+        }
+        Some(zsplit!(buffer, config.is_streamed, config.has_header()))
     }
 
     pub fn initialize<C, T>(&mut self, #[allow(unused_variables)] buff: C) -> ZResult<()>
@@ -547,7 +571,8 @@ impl RBatch<ZSlice> {
         T: AsMut<[u8]> + ZSliceBuffer + 'static,
     {
         #[allow(unused_variables)]
-        let (l, h, p) = Self::split(self.buffer.as_slice(), &self.config);
+        let (l, h, p) = Self::split(self.buffer.as_slice(), &self.config)
+            .ok_or_else(|| zerror!("Invalid batch length"))?;
 
         #[cfg(feature = "transport_compression")]
         {
@@ -555,7 +580,7 @@ impl RBatch<ZSlice> {
                 let b = *h
                     .first()
                     .ok_or_else(|| zerror!("Batch header not present"))?;
-                let header = BatchHeader::new(b);
+                let header = BatchHeader::parse(b)?;
 
                 if header.is_compression() {
                     let zslice = self.decompress(p, buff)?;
@@ -569,6 +594,10 @@ impl RBatch<ZSlice> {
             .buffer
             .subslice(l.len() + h.len()..self.buffer.len())
             .ok_or_else(|| zerror!("Invalid batch length"))?;
+
+        if self.buffer.is_empty() {
+            return Err(zerror!("Empty batch").into());
+        }
 
         Ok(())
     }
@@ -734,5 +763,186 @@ mod tests {
         batch.encode((nmsg.as_ref(), &frame)).unwrap();
         assert_ne!(batch.len(), 0);
         nmsgs_in.push(nmsg.clone());
+    }
+
+    #[cfg(feature = "transport_compression")]
+    #[test]
+    fn reject_uncompressed_close_when_compression_enabled() {
+        use zenoh_protocol::transport::{close, Close};
+
+        let uncompressed_cfg = BatchConfig {
+            mtu: BatchSize::MAX,
+            is_streamed: false,
+            is_compression: false,
+        };
+        let compressed_cfg = BatchConfig {
+            mtu: BatchSize::MAX,
+            is_streamed: false,
+            is_compression: true,
+        };
+
+        let close_msgs = [
+            Close {
+                reason: close::reason::INVALID,
+                session: false,
+            },
+            Close {
+                reason: close::reason::GENERIC,
+                session: false,
+            },
+            Close {
+                reason: close::reason::INVALID,
+                session: true,
+            },
+        ];
+
+        for close in close_msgs {
+            let msg: TransportMessage = close.into();
+            let mut wbatch = WBatch::new(uncompressed_cfg);
+            wbatch.encode(&msg).unwrap();
+            wbatch.finalize(None).unwrap();
+
+            let bytes = wbatch.as_slice().to_vec().into_boxed_slice();
+            let mut rbatch = RBatch::new(compressed_cfg, bytes.into());
+            let res = rbatch.initialize(|| vec![0u8; 64].into_boxed_slice());
+            assert!(
+                res.is_err(),
+                "uncompressed {close:?} ({:02x?}) must be rejected on a compressed batch reader",
+                wbatch.as_slice()
+            );
+        }
+
+        // A Close message serialized with compression framing (header 0x00) must still decode.
+        let close_msg: TransportMessage = Close {
+            reason: close::reason::INVALID,
+            session: false,
+        }
+        .into();
+        let mut wbatch = WBatch::new(compressed_cfg);
+        wbatch.encode(&close_msg).unwrap();
+        let mut support = BBuf::with_capacity(lz4_flex::block::get_maximum_output_size(
+            wbatch.as_slice().len(),
+        ));
+        let res = wbatch.finalize(Some(&mut support)).unwrap();
+        let wire = match res {
+            Finalize::Batch => wbatch.as_slice(),
+            Finalize::Buffer => support.as_slice(),
+        };
+        let mut rbatch = RBatch::new(compressed_cfg, wire.to_vec().into_boxed_slice().into());
+        rbatch
+            .initialize(|| vec![0u8; 64].into_boxed_slice())
+            .unwrap();
+        let decoded: TransportMessage = rbatch.decode().unwrap();
+        assert_eq!(decoded, close_msg);
+    }
+
+    #[test]
+    fn reject_invalid_header_and_empty_batches() {
+        for is_streamed in [false, true] {
+            let cfg = BatchConfig {
+                mtu: BatchSize::MAX,
+                is_streamed,
+                #[cfg(feature = "transport_compression")]
+                is_compression: false,
+            };
+            let empty_wire: &[u8] = if is_streamed { &[0x00, 0x00] } else { &[] };
+            let mut rbatch = RBatch::new(cfg, empty_wire.to_vec().into_boxed_slice().into());
+            assert!(rbatch
+                .initialize(|| vec![0u8; 64].into_boxed_slice())
+                .is_err());
+        }
+
+        #[cfg(feature = "transport_compression")]
+        for is_streamed in [false, true] {
+            let cfg = BatchConfig {
+                mtu: BatchSize::MAX,
+                is_streamed,
+                is_compression: true,
+            };
+            let invalid_payloads: &[&[u8]] = &[
+                // Missing batch header
+                &[],
+                // Valid uncompressed header, empty payload
+                &[0x00],
+                // Valid compressed header, empty payload
+                &[0x01],
+                // Valid compressed header, LZ4 payload that decompresses to 0 bytes
+                &[0x01, 0x00],
+                &[0x01, 0x02],
+                // Reserved header bits set (e.g. Open, Close, InitAck, Frame, all bits)
+                &[0x02, 0x00],
+                &[0x03, 0x02],
+                &[0x21, 0x02],
+                &[0x23, 0x02],
+                &[0xff, 0x02],
+            ];
+            for payload in invalid_payloads {
+                let mut wire = Vec::new();
+                if is_streamed {
+                    wire.extend_from_slice(&(payload.len() as BatchSize).to_le_bytes());
+                }
+                wire.extend_from_slice(payload);
+                let mut rbatch = RBatch::new(cfg, wire.into_boxed_slice().into());
+                let res = rbatch.initialize(|| vec![0u8; 64].into_boxed_slice());
+                assert!(
+                    res.is_err(),
+                    "expected error for is_streamed={is_streamed}, payload={payload:02x?}"
+                );
+            }
+        }
+    }
+
+    #[cfg(all(
+        feature = "transport_compression",
+        feature = "uring",
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64",
+            target_arch = "loongarch64",
+            target_arch = "powerpc64"
+        )
+    ))]
+    #[test]
+    fn reject_uncompressed_close_uring() {
+        use zenoh_buffers::{reader::HasReader, ZBuf};
+
+        let cfg = BatchConfig {
+            mtu: BatchSize::MAX,
+            is_streamed: false,
+            is_compression: true,
+        };
+        let invalid_payloads: &[&[u8]] = &[
+            &[],
+            &[0x00],
+            &[0x01],
+            &[0x01, 0x00],
+            &[0x01, 0x02],
+            &[0x03, 0x02],
+            &[0x23, 0x02],
+        ];
+        for payload in invalid_payloads {
+            let slice: ZSlice = payload.to_vec().into_boxed_slice().into();
+            let mut rbatch = RBatch::new(cfg, slice);
+            assert!(
+                rbatch
+                    .initialize_uring(|| vec![0u8; 64].into_boxed_slice())
+                    .is_err(),
+                "ZSlice initialize_uring should reject {payload:02x?}"
+            );
+
+            let mut zbuf = ZBuf::empty();
+            if !payload.is_empty() {
+                zbuf.push_zslice(payload.to_vec().into_boxed_slice().into());
+            }
+            let mut rbatch = RBatch::new(cfg, zbuf.reader());
+            assert!(
+                rbatch
+                    .initialize_uring(|| vec![0u8; 64].into_boxed_slice())
+                    .is_err(),
+                "ZBufReader initialize_uring should reject {payload:02x?}"
+            );
+        }
     }
 }

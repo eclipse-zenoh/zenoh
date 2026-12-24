@@ -517,4 +517,125 @@ mod tests {
         // Run
         run_with_lowlatency_transport(&endpoints, &endpoints, &channel, &MSG_SIZE_NOFRAG).await;
     }
+
+    #[cfg(feature = "transport_udp")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn transport_unicast_compression_udp_closes_on_uncompressed_close() {
+        use std::{
+            net::{Ipv4Addr, SocketAddr},
+            sync::atomic::AtomicU16,
+        };
+
+        use tokio::net::UdpSocket;
+
+        zenoh_util::init_log_from_env_or("error");
+
+        let lease = Duration::from_millis(600);
+        let router1_port = get_free_udp_port();
+        let router2_port = get_free_udp_port();
+        let router1_ep: EndPoint = format!("udp/127.0.0.1:{router1_port}").parse().unwrap();
+        let router2_ep: EndPoint = format!("udp/127.0.0.1:{router2_port}").parse().unwrap();
+
+        let make_router = |zid_byte: u8| {
+            let unicast = make_transport_manager_builder(
+                #[cfg(feature = "transport_multilink")]
+                1,
+                false,
+            )
+            .lease(lease)
+            .keep_alive(4)
+            .compression(true);
+            TransportManager::builder()
+                .zid(ZenohIdProto::try_from([zid_byte]).unwrap())
+                .whatami(WhatAmI::Router)
+                .unicast(unicast)
+                .build_test(Arc::new(SHRouter::default()))
+                .unwrap()
+        };
+
+        let router1 = make_router(2);
+        let router2 = make_router(3);
+        ztimeout!(router1.add_listener(router1_ep.clone())).unwrap();
+        ztimeout!(router2.add_listener(router2_ep.clone())).unwrap();
+
+        // Forward client UDP datagrams to whichever router port is currently active.
+        let proxy = Arc::new(
+            UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+                .await
+                .unwrap(),
+        );
+        let proxy_port = proxy.local_addr().unwrap().port();
+        let active_router_port = Arc::new(AtomicU16::new(router1_port));
+        let proxy_task = {
+            let proxy = proxy.clone();
+            let active_router_port = active_router_port.clone();
+            tokio::spawn(async move {
+                let mut client_addr: Option<SocketAddr> = None;
+                let mut buf = [0u8; 65536];
+                while let Ok((n, src)) = proxy.recv_from(&mut buf).await {
+                    let target_router = SocketAddr::from((
+                        Ipv4Addr::LOCALHOST,
+                        active_router_port.load(Ordering::SeqCst),
+                    ));
+                    if src.port() == router1_port || src.port() == router2_port {
+                        if src.port() == target_router.port() {
+                            if let Some(client) = client_addr {
+                                let _ = proxy.send_to(&buf[..n], client).await;
+                            }
+                        }
+                    } else {
+                        client_addr = Some(src);
+                        let _ = proxy.send_to(&buf[..n], target_router).await;
+                    }
+                }
+            })
+        };
+
+        let client_unicast = make_transport_manager_builder(
+            #[cfg(feature = "transport_multilink")]
+            1,
+            false,
+        )
+        .lease(lease)
+        .keep_alive(4)
+        .compression(true);
+        let client = TransportManager::builder()
+            .zid(ZenohIdProto::try_from([1]).unwrap())
+            .whatami(WhatAmI::Client)
+            .unicast(client_unicast)
+            .build_test(Arc::new(SHClient))
+            .unwrap();
+
+        let proxy_ep: EndPoint = format!("udp/127.0.0.1:{proxy_port}").parse().unwrap();
+        let client_transport = ztimeout!(client.open_transport_unicast(proxy_ep)).unwrap();
+        assert_eq!(client.get_transports_unicast().await.len(), 1);
+
+        // Reroute client traffic to router2, which has no session for this client and replies
+        // with an uncompressed Close(INVALID) datagram.
+        active_router_port.store(router2_port, Ordering::SeqCst);
+
+        let mut msg = NetworkMessage::from(Push {
+            wire_expr: "test".into(),
+            ext_qos: QoSType::new(Priority::DEFAULT, CongestionControl::Drop, false),
+            ..Push::from(vec![0u8; 16])
+        });
+        let _ = client_transport.schedule(msg.as_mut());
+
+        let closed = tokio::time::timeout(lease * 3, async {
+            while !client.get_transports_unicast().await.is_empty() {
+                tokio::time::sleep(SLEEP_COUNT).await;
+            }
+        })
+        .await;
+
+        proxy_task.abort();
+        ztimeout!(client.close());
+        ztimeout!(router1.close());
+        ztimeout!(router2.close());
+
+        assert!(
+            closed.is_ok(),
+            "client transport stayed open after receiving uncompressed Close from unaware router"
+        );
+    }
 }
