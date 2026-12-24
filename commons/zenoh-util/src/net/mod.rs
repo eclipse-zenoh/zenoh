@@ -133,6 +133,41 @@ pub fn get_interface(name: &str) -> ZResult<Option<IpAddr>> {
     }
 }
 
+/// Returns the names and IPv4 addresses of the active, broadcast-capable interfaces on a subnet
+/// whose directed broadcast address is `broadcast`.
+pub fn get_ipv4_addresses_with_broadcast(broadcast: std::net::Ipv4Addr) -> Vec<(String, IpAddr)> {
+    #[cfg(unix)]
+    {
+        IFACES
+            .iter()
+            // Linux loopback carries no IFF_BROADCAST but delivers 127.255.255.255.
+            .filter(|iface| {
+                iface.is_up()
+                    && iface.is_running()
+                    && (iface.is_broadcast() || (cfg!(target_os = "linux") && iface.is_loopback()))
+            })
+            // One address per interface: more on the same subnet would only duplicate scouts.
+            .filter_map(|iface| {
+                iface
+                    .ips
+                    .iter()
+                    // /31 and /32 subnets have no broadcast address (RFC 3021).
+                    .find(|ipnet| {
+                        ipnet.is_ipv4()
+                            && (1..=30).contains(&ipnet.prefix())
+                            && ipnet.broadcast() == IpAddr::V4(broadcast)
+                    })
+                    .map(|ipnet| (iface.name.clone(), ipnet.ip()))
+            })
+            .collect()
+    }
+    #[cfg(windows)]
+    {
+        let _ = broadcast;
+        Vec::new()
+    }
+}
+
 /// Get the network interface to bind the UDP sending port to when not specified by user
 pub fn get_multicast_interfaces() -> Vec<IpAddr> {
     #[cfg(unix)]
