@@ -11,11 +11,17 @@
 // Contributors:
 //   ZettaScale Zenoh Team, <zenoh@zettascale.tech>
 //
-#[cfg(all(feature = "uring", target_os = "linux"))]
-use std::os::fd::{AsRawFd, RawFd};
-use std::{cell::UnsafeCell, fmt, net::SocketAddr, sync::Arc, time::Duration};
+use std::{borrow::Borrow, cell::UnsafeCell, fmt, net::SocketAddr, sync::Arc, time::Duration};
+#[cfg(unix)]
+use std::{
+    io::Write,
+    mem::ManuallyDrop,
+    os::fd::{AsRawFd, FromRawFd, RawFd},
+};
 
 use async_trait::async_trait;
+#[cfg(unix)]
+use tokio::io::{unix::AsyncFd, Interest};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -36,7 +42,10 @@ use zenoh_result::{bail, zerror, Error as ZError, ZResult};
 use crate::{utils::TcpLinkConfig, TCP_ACCEPT_THROTTLE_TIME, TCP_DEFAULT_MTU, TCP_LOCATOR_PREFIX};
 
 pub struct LinkUnicastTcp {
-    // The underlying socket as returned from the tokio library
+    // Declared before `socket` so that it is dropped first: it refers to its descriptor
+    #[cfg(unix)]
+    writer: Option<AsyncFd<SocketWriter>>,
+    // The underlying socket, see `LinkUnicastTcp::new`
     socket: UnsafeCell<TcpStream>,
     // The source socket address of this link (address used on the local host)
     src_addr: SocketAddr,
@@ -50,8 +59,81 @@ pub struct LinkUnicastTcp {
 
 unsafe impl Sync for LinkUnicastTcp {}
 
+/// The socket of a `LinkUnicastTcp` for writing. It does not own the descriptor.
+#[cfg(unix)]
+struct SocketWriter(ManuallyDrop<std::net::TcpStream>);
+
+#[cfg(unix)]
+impl AsRawFd for SocketWriter {
+    fn as_raw_fd(&self) -> RawFd {
+        self.0.as_raw_fd()
+    }
+}
+
+/// The runtime whose workers run the tasks spawned on `zrt`.
+fn handed_over(zrt: zenoh_runtime::ZRuntime) -> zenoh_runtime::ZRuntime {
+    let param: &zenoh_runtime::RuntimeParam = zrt.borrow();
+    param.handover.unwrap_or(zrt)
+}
+
 impl LinkUnicastTcp {
-    fn new(socket: TcpStream, src_addr: SocketAddr, dst_addr: SocketAddr) -> LinkUnicastTcp {
+    /// Builds a link on `socket` and registers the socket with the I/O drivers of the
+    /// runtimes whose tasks use it.
+    ///
+    /// A socket is driven by the runtime it is created in: the Net runtime for an outgoing
+    /// connection, the Acceptor runtime for an incoming one. Those runtimes have a single
+    /// worker by default, and that worker also runs code that blocks: it sends the
+    /// declarations of the session to a new transport, and it runs tasks that publish and
+    /// therefore wait for the routing tables. While it is blocked nobody delivers the
+    /// readiness events of the socket, so the TX task of the link never learns that the
+    /// socket is writable again, and whoever holds the routing tables while pushing to
+    /// that link is stuck until `wait_before_close` expires.
+    ///
+    /// On Unix, when the RX and TX runtimes are distinct, as by default, the socket is
+    /// registered with the RX runtime, whose task reads the link, and once more, for
+    /// writability only, with the TX runtime, whose task writes it. A readiness event then
+    /// wakes a worker of the runtime that runs the waiting task, not a worker of another
+    /// runtime that hands the task over. Reading does not depend on the TX workers, and
+    /// writing does not depend on the RX workers, which run callbacks and routing that may
+    /// block. The reads of the link establishment, which run on the Acceptor or Net runtime,
+    /// depend on the RX workers then.
+    ///
+    /// Otherwise the socket is registered with the TX runtime only: tokio has no `AsyncFd`
+    /// on other platforms, and the I/O driver of one runtime cannot hold two registrations
+    /// of a socket. The workers of the TX runtime only run TX tasks, unless it is handed
+    /// over to another runtime. A TX task can still block its worker: when its link is
+    /// closed while senders wait for a batch of that link, it waits for them. That stops
+    /// every TX task already, and with this registration the readiness events of the TCP
+    /// links as well.
+    fn new(
+        socket: TcpStream,
+        src_addr: SocketAddr,
+        dst_addr: SocketAddr,
+    ) -> std::io::Result<LinkUnicastTcp> {
+        let split = cfg!(unix)
+            && handed_over(zenoh_runtime::ZRuntime::RX) != handed_over(zenoh_runtime::ZRuntime::TX);
+        let socket = socket.into_std()?;
+        let socket = {
+            let _guard = if split {
+                zenoh_runtime::ZRuntime::RX.enter()
+            } else {
+                zenoh_runtime::ZRuntime::TX.enter()
+            };
+            TcpStream::from_std(socket)?
+        };
+        #[cfg(unix)]
+        let writer = if split {
+            // SAFETY: the descriptor stays open while `writer` exists: `socket` owns it and
+            // is dropped after `writer`. `ManuallyDrop` keeps `writer` from closing it.
+            let writer = SocketWriter(ManuallyDrop::new(unsafe {
+                std::net::TcpStream::from_raw_fd(socket.as_raw_fd())
+            }));
+            let _guard = zenoh_runtime::ZRuntime::TX.enter();
+            Some(AsyncFd::with_interest(writer, Interest::WRITABLE)?)
+        } else {
+            None
+        };
+
         // Set the TCP nodelay option
         if let Err(err) = socket.set_nodelay(true) {
             tracing::warn!(
@@ -93,19 +175,31 @@ impl LinkUnicastTcp {
         }
 
         // Build the Tcp object
-        LinkUnicastTcp {
+        Ok(LinkUnicastTcp {
+            #[cfg(unix)]
+            writer,
             socket: UnsafeCell::new(socket),
             src_addr,
             src_locator: Locator::new(TCP_LOCATOR_PREFIX, src_addr.to_string(), "").unwrap(),
             dst_addr,
             dst_locator: Locator::new(TCP_LOCATOR_PREFIX, dst_addr.to_string(), "").unwrap(),
             mtu,
-        }
+        })
     }
 
     #[allow(clippy::mut_from_ref)]
     fn get_mut_socket(&self) -> &mut TcpStream {
         unsafe { &mut *self.socket.get() }
+    }
+
+    async fn write_socket(&self, buffer: &[u8]) -> std::io::Result<usize> {
+        #[cfg(unix)]
+        if let Some(writer) = &self.writer {
+            return writer
+                .async_io(Interest::WRITABLE, |writer| (&*writer.0).write(buffer))
+                .await;
+        }
+        self.get_mut_socket().write(buffer).await
     }
 }
 
@@ -122,19 +216,28 @@ impl LinkUnicastTrait for LinkUnicastTcp {
     }
 
     async fn write(&self, buffer: &[u8], _priority: Option<Priority>) -> ZResult<usize> {
-        self.get_mut_socket().write(buffer).await.map_err(|e| {
+        self.write_socket(buffer).await.map_err(|e| {
             let e = zerror!("Write error on TCP link {}: {}", self, e);
             tracing::trace!("{}", e);
             e.into()
         })
     }
 
-    async fn write_all(&self, buffer: &[u8], _priority: Option<Priority>) -> ZResult<()> {
-        self.get_mut_socket().write_all(buffer).await.map_err(|e| {
+    async fn write_all(&self, mut buffer: &[u8], _priority: Option<Priority>) -> ZResult<()> {
+        while !buffer.is_empty() {
+            let e = match self.write_socket(buffer).await {
+                Ok(0) => std::io::ErrorKind::WriteZero.into(),
+                Ok(n) => {
+                    buffer = &buffer[n..];
+                    continue;
+                }
+                Err(e) => e,
+            };
             let e = zerror!("Write error on TCP link {}: {}", self, e);
             tracing::trace!("{}", e);
-            e.into()
-        })
+            return Err(e.into());
+        }
+        Ok(())
     }
 
     async fn read(&self, buffer: &mut [u8], _priority: Option<Priority>) -> ZResult<usize> {
@@ -277,7 +380,9 @@ impl LinkManagerUnicastTrait for LinkManagerUnicastTcp {
             .await
             .map_err(|e| zerror!("Can not create a new TCP link bound to {}: {}", endpoint, e))?;
 
-        let link = Arc::new(LinkUnicastTcp::new(stream, src_addr, dst_addr));
+        let link = LinkUnicastTcp::new(stream, src_addr, dst_addr)
+            .map_err(|e| zerror!("Can not create a new TCP link bound to {}: {}", endpoint, e))?;
+        let link = Arc::new(link);
         Ok(LinkUnicast::from(link as Arc<dyn LinkUnicastTrait>))
     }
 
@@ -410,7 +515,16 @@ async fn accept_task(
 
                         tracing::debug!("Accepted TCP connection on {:?}: {:?}", src_addr, dst_addr);
                         // Create the new link object
-                        let link: Arc<dyn LinkUnicastTrait> = Arc::new(LinkUnicastTcp::new(stream, src_addr, dst_addr));
+                        let link: Arc<dyn LinkUnicastTrait> = match LinkUnicastTcp::new(stream, src_addr, dst_addr) {
+                            Ok(link) => Arc::new(link),
+                            Err(e) => {
+                                tracing::warn!(
+                                    "Dropping the TCP connection from {}: can not register it with the runtimes: {}",
+                                    dst_addr, e
+                                );
+                                continue;
+                            }
+                        };
 
                         // Communicate the new link to the initial transport manager
                         if let Err(e) = manager.send_async(LinkUnicast::from(link)).await {
@@ -454,12 +568,165 @@ mod tests {
             for stream in [connected.unwrap(), accepted.unwrap().0] {
                 let src_addr = stream.local_addr().unwrap();
                 let dst_addr = stream.peer_addr().unwrap();
-                let link = LinkUnicastTcp::new(stream, src_addr, dst_addr);
+                let link = LinkUnicastTcp::new(stream, src_addr, dst_addr).unwrap();
                 let linger = socket2::SockRef::from(&*link.get_mut_socket())
                     .linger()
                     .unwrap();
                 assert_eq!(linger, None);
             }
         });
+    }
+
+    const TIMEOUT: Duration = Duration::from_secs(10);
+
+    // The tests that block runtime workers run one at a time: the runtimes are shared.
+    static BLOCKING_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    // Blocks every worker of `runtime` until the returned senders are dropped.
+    fn block_workers(runtime: zenoh_runtime::ZRuntime) -> Vec<std::sync::mpsc::Sender<()>> {
+        let count = runtime.metrics().num_workers();
+        let (blocked_tx, blocked_rx) = std::sync::mpsc::channel();
+        let releases = (0..count)
+            .map(|_| {
+                let (release, released) = std::sync::mpsc::channel::<()>();
+                let blocked_tx = blocked_tx.clone();
+                runtime.spawn(async move {
+                    let _ = blocked_tx.send(());
+                    let _ = released.recv();
+                });
+                release
+            })
+            .collect();
+        for _ in 0..count {
+            blocked_rx.recv_timeout(TIMEOUT).unwrap();
+        }
+        releases
+    }
+
+    // Opens a TCP link from the Net runtime and returns it with the accepted peer socket.
+    fn open_link() -> (LinkUnicast, std::net::TcpStream) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint: EndPoint = format!("tcp/{}", listener.local_addr().unwrap())
+            .parse()
+            .unwrap();
+
+        let (new_link_tx, _new_link_rx) = flume::unbounded();
+        let manager = LinkManagerUnicastTcp::new(new_link_tx);
+        let (link_tx, link_rx) = std::sync::mpsc::channel();
+        zenoh_runtime::ZRuntime::Net.spawn(async move {
+            let _ = link_tx.send(manager.new_link(endpoint).await);
+        });
+        let link = link_rx.recv_timeout(TIMEOUT).unwrap().unwrap();
+        let (peer, _) = listener.accept().unwrap();
+        (link, peer)
+    }
+
+    // Fills the socket of `link` from the TX runtime and checks that the write resumes
+    // once `peer` reads, although the runtime that created the socket is blocked.
+    fn write_resumes(link: LinkUnicast, mut peer: std::net::TcpStream) {
+        const SIZE: usize = 16 * 1024 * 1024;
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        zenoh_runtime::ZRuntime::TX.spawn(async move {
+            let res = link.write_all(&vec![0u8; SIZE], None).await;
+            let _ = done_tx.send(res.map_err(|e| e.to_string()));
+        });
+        // Let the write fill the socket buffers, so that it has to wait for the socket to
+        // be writable. Some platforms take the whole buffer at once: nothing to check then.
+        if let Ok(res) = done_rx.recv_timeout(Duration::from_millis(500)) {
+            assert_eq!(res, Ok(()));
+            return;
+        }
+
+        let reader = std::thread::spawn(move || {
+            let mut buf = vec![0u8; 65536];
+            let mut read = 0;
+            while read < SIZE {
+                match std::io::Read::read(&mut peer, &mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => read += n,
+                }
+            }
+            read
+        });
+        assert_eq!(done_rx.recv_timeout(TIMEOUT), Ok(Ok(())));
+        assert_eq!(reader.join().unwrap(), SIZE);
+    }
+
+    // The link must make progress while the worker of the Net runtime, where an outgoing
+    // connection is created, is blocked. See `LinkUnicastTcp::new`.
+    #[test]
+    fn outgoing_tcp_link_writes_while_net_runtime_is_blocked() {
+        if handed_over(zenoh_runtime::ZRuntime::Net) == handed_over(zenoh_runtime::ZRuntime::TX) {
+            return;
+        }
+        let _serial = BLOCKING_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let (link, peer) = open_link();
+        let _release = block_workers(zenoh_runtime::ZRuntime::Net);
+        write_resumes(link, peer);
+    }
+
+    // Same for the Acceptor runtime, where an incoming connection is accepted.
+    #[test]
+    fn incoming_tcp_link_writes_while_acceptor_runtime_is_blocked() {
+        if handed_over(zenoh_runtime::ZRuntime::Acceptor)
+            == handed_over(zenoh_runtime::ZRuntime::TX)
+        {
+            return;
+        }
+        let _serial = BLOCKING_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let (new_link_tx, new_link_rx) = flume::unbounded();
+        let manager = LinkManagerUnicastTcp::new(new_link_tx);
+        let (locator_tx, locator_rx) = std::sync::mpsc::channel();
+        zenoh_runtime::ZRuntime::Application.spawn(async move {
+            let endpoint: EndPoint = "tcp/127.0.0.1:0".parse().unwrap();
+            let locator = manager.new_listener(endpoint).await;
+            // Hand the manager back: dropping it would stop the listener.
+            let _ = locator_tx.send((locator, manager));
+        });
+        let (locator, _manager) = locator_rx.recv_timeout(TIMEOUT).unwrap();
+        let locator = locator.unwrap();
+
+        let peer = std::net::TcpStream::connect(locator.address().as_str()).unwrap();
+        let link = new_link_rx.recv_timeout(TIMEOUT).unwrap();
+
+        let _release = block_workers(zenoh_runtime::ZRuntime::Acceptor);
+        write_resumes(link, peer);
+    }
+
+    // Writing must not depend on the RX runtime, whose workers run callbacks and routing
+    // that may block. See `LinkUnicastTcp::new`.
+    #[cfg(unix)]
+    #[test]
+    fn tcp_link_writes_while_rx_runtime_is_blocked() {
+        if handed_over(zenoh_runtime::ZRuntime::RX) == handed_over(zenoh_runtime::ZRuntime::TX) {
+            return;
+        }
+        let _serial = BLOCKING_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let (link, peer) = open_link();
+        let _release = block_workers(zenoh_runtime::ZRuntime::RX);
+        write_resumes(link, peer);
+    }
+
+    // Reading must not depend on the TX runtime, whose worker may block while a link is
+    // closed. See `LinkUnicastTcp::new`.
+    #[cfg(unix)]
+    #[test]
+    fn tcp_link_reads_while_tx_runtime_is_blocked() {
+        if handed_over(zenoh_runtime::ZRuntime::RX) == handed_over(zenoh_runtime::ZRuntime::TX) {
+            return;
+        }
+        let _serial = BLOCKING_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let (link, mut peer) = open_link();
+        let _release = block_workers(zenoh_runtime::ZRuntime::TX);
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        zenoh_runtime::ZRuntime::RX.spawn(async move {
+            let mut buffer = [0u8; 4];
+            let res = link.read_exact(&mut buffer, None).await;
+            let _ = done_tx.send(res.map(|_| buffer).map_err(|e| e.to_string()));
+        });
+        std::io::Write::write_all(&mut peer, b"ping").unwrap();
+        assert_eq!(done_rx.recv_timeout(TIMEOUT), Ok(Ok(*b"ping")));
     }
 }
