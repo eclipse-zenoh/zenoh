@@ -20,6 +20,7 @@ use zenoh_protocol::{
         interest::InterestId,
     },
 };
+use zenoh_sync::get_mut_unchecked;
 
 use super::tables::NodeId;
 use crate::net::routing::{
@@ -166,12 +167,14 @@ impl Face {
                             for hat in tables.hats.values_mut() {
                                 hat.unpropagate_token(ctx.reborrow(), res.clone());
                             }
-                            Resource::clean(&mut res);
                         }
                         [last_owner] if last_owner != &region => tables.hats[last_owner]
                             .unpropagate_last_non_owned_token(ctx, res.clone()),
                         _ => {}
                     }
+
+                    get_mut_unchecked(&mut res).remove_face_ctx_if_empty(self.state.id);
+                    Resource::clean(&mut res);
                 }
             },
         );

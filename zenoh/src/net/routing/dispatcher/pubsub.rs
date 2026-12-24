@@ -20,6 +20,7 @@ use zenoh_protocol::{
     core::{Region, Reliability, WireExpr},
     network::{declare::SubscriberId, push::ext, Push},
 };
+use zenoh_sync::get_mut_unchecked;
 
 use super::{
     face::FaceState,
@@ -107,7 +108,7 @@ impl Face {
             };
 
             if let Some(mut res) =
-                tables.hats[region].unregister_subscriber(ctx.reborrow(), id, res.clone(), node_id)
+                tables.hats[region].unregister_subscriber(ctx.reborrow(), id, res, node_id)
             {
                 tables.hats[region].disable_data_routes(&mut res);
 
@@ -121,10 +122,12 @@ impl Face {
                     for hat in tables.hats.values_mut() {
                         hat.unpropagate_subscriber(ctx.reborrow(), res.clone());
                     }
-                    Resource::clean(&mut res);
                 } else if let [last_owner] = &mut *remaining {
                     last_owner.unpropagate_last_non_owned_subscriber(ctx, res.clone())
                 }
+
+                get_mut_unchecked(&mut res).remove_face_ctx_if_empty(self.state.id);
+                Resource::clean(&mut res);
             }
         });
     }
