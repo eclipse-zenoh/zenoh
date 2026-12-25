@@ -49,17 +49,15 @@ impl TransportMulticastInner {
         );
         #[cfg(feature = "shared-memory")]
         {
-            if let Some(shm_context) = &self.shm_context {
-                use crate::unicast::establishment::ext::shm::handoff::RxHandoffChannel;
+            use crate::unicast::establishment::ext::shm::handoff::RxHandoffChannel;
 
-                if let Err(e) = crate::common::shm::interop::map_zmsg_to_shmbuf(
-                    msg.as_mut(),
-                    &shm_context.shm_reader,
-                    &RxHandoffChannel::Disabled, // Multicast transport is unreliable, so it don't support SHM handoff
-                ) {
-                    tracing::debug!("Error receiving SHM buffer: {e}");
-                    return Ok(());
-                }
+            if let Err(e) = crate::common::shm::interop::map_zmsg_to_shmbuf(
+                msg.as_mut(),
+                self.shm_context.as_ref().map(|c| &c.shm_reader),
+                &RxHandoffChannel::Disabled, // Multicast transport is unreliable, so it don't support SHM handoff
+            ) {
+                tracing::debug!("Error receiving SHM buffer: {e}");
+                return Ok(());
             }
         }
         peer.handler.handle_message(msg)

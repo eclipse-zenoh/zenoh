@@ -331,9 +331,15 @@ pub fn map_zmsg_to_partner<ShmCfg: PartnerShmConfig>(
     open.close()
 }
 
+/// Mounts the SHM buffers that a received message refers to.
+///
+/// `shmr` is `None` if the transport does not use SHM. This has to be called then as well: the remote
+/// may send SHM descriptors nevertheless, because it ignores what was negotiated, or because nothing
+/// is negotiated in a multicast group. Such a message is an error, as nobody after this can tell its
+/// descriptors from payload or send them on.
 pub fn map_zmsg_to_shmbuf(
     msg: NetworkMessageMut,
-    shmr: &ShmReader,
+    shmr: Option<&ShmReader>,
     handoff: &RxHandoffChannel,
 ) -> ZResult<()> {
     match msg.body {
@@ -372,11 +378,11 @@ pub trait PartnerShmConfig {
 // On RX and TX we need to do the following conversion:
 trait MapShm {
     // RX:
-    // - shminfo -> shmbuf
+    // - shminfo -> shmbuf, or an error if there is no reader
     // - rawbuf -> rawbuf (no changes)
     fn map_to_shmbuf(
         &mut self,
-        shmr: &ShmReader,
+        shmr: Option<&ShmReader>,
         handoff: &RxHandoffChannel,
         priority: Priority,
     ) -> ZResult<()>;
@@ -423,7 +429,7 @@ fn map_to_partner<const ID: u8, ShmCfg: PartnerShmConfig>(
 fn map_to_shmbuf<const ID: u8>(
     zbuf: &mut ZBuf,
     ext_shm: &mut Option<ShmType<ID>>,
-    shmr: &ShmReader,
+    shmr: Option<&ShmReader>,
     handoff: &RxHandoffChannel,
     priority: Priority,
 ) -> ZResult<()> {
@@ -432,7 +438,10 @@ fn map_to_shmbuf<const ID: u8>(
         *ext_shm = None;
         for zs in zbuf.zslices_mut() {
             if zs.kind == ZSliceKind::ShmPtr {
-                let new_result = map_zslice_to_shmbuf(zs, shmr);
+                let new_result = match shmr {
+                    Some(shmr) => map_zslice_to_shmbuf(zs, shmr),
+                    None => Err(zerror!("SHM descriptor on a transport without SHM").into()),
+                };
                 // Handle RX handoff
                 handoff.on_rx(priority);
                 if let Err(e) = new_result {
@@ -466,7 +475,7 @@ impl MapShm for Put {
 
     fn map_to_shmbuf(
         &mut self,
-        shmr: &ShmReader,
+        shmr: Option<&ShmReader>,
         handoff: &RxHandoffChannel,
         priority: Priority,
     ) -> ZResult<()> {
@@ -504,7 +513,7 @@ impl MapShm for Query {
 
     fn map_to_shmbuf(
         &mut self,
-        shmr: &ShmReader,
+        shmr: Option<&ShmReader>,
         handoff: &RxHandoffChannel,
         priority: Priority,
     ) -> ZResult<()> {
@@ -545,7 +554,7 @@ impl MapShm for Reply {
 
     fn map_to_shmbuf(
         &mut self,
-        shmr: &ShmReader,
+        shmr: Option<&ShmReader>,
         handoff: &RxHandoffChannel,
         priority: Priority,
     ) -> ZResult<()> {
@@ -581,7 +590,7 @@ impl MapShm for Err {
 
     fn map_to_shmbuf(
         &mut self,
-        shmr: &ShmReader,
+        shmr: Option<&ShmReader>,
         handoff: &RxHandoffChannel,
         priority: Priority,
     ) -> ZResult<()> {
