@@ -15,7 +15,7 @@ use std::{
     collections::HashMap,
     fmt,
     sync::{
-        atomic::{AtomicUsize, Ordering::SeqCst},
+        atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
         Arc,
     },
     time::Duration,
@@ -106,6 +106,8 @@ pub struct TransportManagerStateUnicast {
     pub(super) link_managers: Arc<AsyncMutex<HashMap<LinkKey, LinkManagerUnicast>>>,
     // Established transports
     pub(super) transports: Arc<AsyncMutex<HashMap<ZenohIdProto, Arc<dyn TransportUnicastTrait>>>>,
+    // Set, under the `transports` lock, once close_unicast has drained `transports`.
+    pub(super) closed: Arc<AtomicBool>,
     // Multilink
     #[cfg(feature = "transport_multilink")]
     pub(super) multilink: Arc<MultiLink>,
@@ -305,6 +307,7 @@ impl TransportManagerBuilderUnicast {
             incoming: Arc::new(AtomicUsize::new(0)),
             link_managers: Arc::new(AsyncMutex::new(HashMap::new())),
             transports: Arc::new(AsyncMutex::new(HashMap::new())),
+            closed: Arc::new(AtomicBool::new(false)),
             #[cfg(feature = "transport_multilink")]
             multilink: Arc::new(MultiLink::make(prng, config.max_links > 1)?),
             #[cfg(feature = "transport_auth")]
@@ -366,10 +369,14 @@ impl TransportManager {
             }
         }
 
-        let mut tu_guard = zasynclock!(self.state.unicast.transports)
-            .drain()
-            .map(|(_, v)| v)
-            .collect::<Vec<Arc<dyn TransportUnicastTrait>>>();
+        let mut tu_guard = {
+            let mut transports = zasynclock!(self.state.unicast.transports);
+            self.state.unicast.closed.store(true, SeqCst);
+            transports
+                .drain()
+                .map(|(_, v)| v)
+                .collect::<Vec<Arc<dyn TransportUnicastTrait>>>()
+        };
         for tu in tu_guard.drain(..) {
             let _ = tu.close(close::reason::GENERIC).await;
         }
@@ -609,6 +616,22 @@ impl TransportManager {
                     }
                 }
             };
+        }
+
+        if self.state.unicast.closed.load(SeqCst) {
+            let e = zerror!(
+                "{} Transport manager is closed. Denying new transport with peer: {}",
+                self.zid(),
+                config.zid
+            );
+            tracing::debug!("{e}");
+            let (l, asl) = link.fail();
+            return Err(InitTransportError::Link(Box::new((
+                e.into(),
+                l,
+                asl,
+                close::reason::GENERIC,
+            ))));
         }
 
         // Verify that the node does not try to connect to itself
