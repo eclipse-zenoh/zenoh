@@ -18,5 +18,28 @@ User=zenohd
 StandardOutput=syslog
 StandardError=syslog
 SyslogIdentifier=zenohd
+# Take away what the router does not need
+NoNewPrivileges=true
+ProtectSystem=full
+ProtectHome=true
+ProtectProc=invisible
+PrivateDevices=true
+ProtectClock=true
+ProtectControlGroups=true
+ProtectHostname=true
+ProtectKernelLogs=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@aio @keyring
+SystemCallErrorNumber=EPERM
+
 [Install]
 WantedBy=multi-user.target
