@@ -358,18 +358,24 @@ impl Face {
         };
 
         // Unregister keyexpr interest
-        get_mut_unchecked(ctx.src_face)
+        let key_interest_res = get_mut_unchecked(ctx.src_face)
             .remote_key_interests
-            .remove(&msg.id);
+            .remove(&msg.id)
+            .flatten();
 
         let hats = &mut tables.hats;
         let region = ctx.src_face.region;
 
-        let Some(remote_interest) = hats[region].unregister_interest(ctx.reborrow(), msg) else {
-            return;
-        };
-
-        hats[Region::North].route_interest_final(ctx, msg, &remote_interest);
+        let remote_interest = hats[region].unregister_interest(ctx.reborrow(), msg);
+        if let Some(ref remote_interest) = remote_interest {
+            hats[Region::North].route_interest_final(ctx, msg, remote_interest);
+        }
+        if let Some(mut res) = remote_interest.and_then(|i| i.res) {
+            Resource::clean(&mut res);
+        }
+        if let Some(mut res) = key_interest_res {
+            Resource::clean(&mut res);
+        }
     }
 
     #[tracing::instrument(level = "debug", skip(self, wtables, _node_id, send_declare), ret)]
