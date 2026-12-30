@@ -12,8 +12,8 @@
 //   ZettaScale Zenoh Team, <zenoh@zettascale.tech>
 //
 use std::{
-    cmp::min, collections::BTreeMap, fmt, future::IntoFuture, hash::Hash, str::FromStr, sync::Weak,
-    time::Instant,
+    cmp::min, collections::BTreeMap, fmt, future::IntoFuture, hash::Hash, num::NonZeroUsize,
+    str::FromStr, sync::Weak, time::Instant,
 };
 
 use lru::LruCache;
@@ -716,7 +716,7 @@ fn spawn_periodic_queries(
     source_id: EntityGlobalId,
 ) -> Option<AbortOnDropHandle<()>> {
     let period = period?;
-    let statesref = statesref.clone();
+    let statesref = Arc::downgrade(statesref);
     Some(AbortOnDropHandle::new(ZRuntime::Application.spawn(
         async move {
             let mut interval = tokio::time::interval(period);
@@ -724,6 +724,9 @@ fn spawn_periodic_queries(
             interval.tick().await; // interval first tick is immediate
             loop {
                 interval.tick().await;
+                let Some(statesref) = statesref.upgrade() else {
+                    break;
+                };
                 periodic_query(&statesref, source_id);
             }
         },
@@ -788,48 +791,78 @@ fn periodic_query(statesref: &Arc<Mutex<State>>, source_id: EntityGlobalId) {
         .wait();
 }
 
+#[zenoh_macros::unstable]
+const DEFAULT_MAX_SOURCES: usize = 1024;
+
+#[zenoh_macros::unstable]
+const MAX_GC_INTERVAL: Duration = Duration::from_secs(60);
+
+#[zenoh_macros::unstable]
+#[inline]
+fn default_max_sources() -> NonZeroUsize {
+    NonZeroUsize::new(DEFAULT_MAX_SOURCES).expect("DEFAULT_MAX_SOURCES must be non-zero")
+}
+
+/// Garbage collect a source state cache and return the oldest remaining access instant.
+#[zenoh_macros::unstable]
+fn garbage_collect<K: Copy + Eq + Hash, T>(
+    states: &mut LruCache<K, SourceState<T>>,
+    retention_period: Duration,
+    now: Instant,
+) -> Instant {
+    while let Some((&key, state)) = states.peek_lru() {
+        if now.saturating_duration_since(state.latest_access) <= retention_period {
+            return state.latest_access;
+        // if the publisher is still marked as alive, just update its latest access
+        // (accessing the state will also move it to the back of the LRU list)
+        } else if state.alive {
+            states.get_mut(&key).unwrap().latest_access = now;
+        } else {
+            states.pop_lru();
+        }
+    }
+    now
+}
+
+#[zenoh_macros::unstable]
+fn next_gc_sleep_until(
+    now: Instant,
+    oldest_access: Instant,
+    retention_period: Duration,
+) -> Instant {
+    let max_deadline = now.checked_add(MAX_GC_INTERVAL).unwrap_or(now);
+    oldest_access
+        .checked_add(retention_period)
+        .map(|expiry| min(expiry, max_deadline))
+        .unwrap_or(max_deadline)
+}
+
 /// Garbage collects the source states' lists.
 ///
-/// Reclamation is based on `SourceState::latest_access`; alive publishers are not reclaimed.
+/// Reclamation is based on `SourceState::latest_access`; alive publishers are not reclaimed
+/// by GC, though the bounded LRU cache still evicts least-recently-used entries at capacity.
 async fn gc_task(statesref: Weak<Mutex<State>>, retention_period: Duration) {
-    /// Garbage collect a lists and return the oldest access.
-    fn garbage_collect<K: Copy + Eq + Hash, T>(
-        states: &mut LruCache<K, SourceState<T>>,
-        retention_period: Duration,
-        now: Instant,
-    ) -> Instant {
-        while let Some((&key, state)) = states.peek_lru() {
-            if now.duration_since(state.latest_access) <= retention_period {
-                return state.latest_access;
-            // if the publisher is still marked as alive, just update its latest access
-            // (accessing the state will also move it to the back of the LRU list)
-            } else if state.alive {
-                states.get_mut(&key).unwrap().latest_access = now;
-            } else {
-                states.pop_lru();
-            }
-        }
-        now
-    }
-    // start by sleeping for the initial retention period
-    tokio::time::sleep(retention_period).await;
+    let initial_sleep = min(retention_period, MAX_GC_INTERVAL);
+    tokio::time::sleep(initial_sleep).await;
     loop {
-        let oldest_access = {
+        let (now, oldest_access) = {
             let Some(states) = statesref.upgrade() else {
                 // either the task was scheduled concurrently to its abortion, so we don't care
                 // sleeping, or we are in the theoretically possible but zero probability case
                 // of `new_cyclic` not having returned yet, so we still don't care sleeping.
-                tokio::time::sleep(retention_period).await;
+                tokio::time::sleep(initial_sleep).await;
                 continue;
             };
             let mut states = states.lock().unwrap();
             let now = Instant::now();
-            min(
+            let oldest = min(
                 garbage_collect(&mut states.sequenced_states, retention_period, now),
                 garbage_collect(&mut states.timestamped_states, retention_period, now),
-            )
+            );
+            (now, oldest)
         };
-        tokio::time::sleep_until((oldest_access + retention_period).into()).await;
+        let sleep_until = next_gc_sleep_until(now, oldest_access, retention_period);
+        tokio::time::sleep_until(sleep_until.into()).await;
     }
 }
 
@@ -870,8 +903,8 @@ impl<Handler> AdvancedSubscriber<Handler> {
         let statesref = Arc::new_cyclic(|weak| {
             Mutex::new(State {
                 next_id: 0,
-                sequenced_states: LruCache::unbounded(),
-                timestamped_states: LruCache::unbounded(),
+                sequenced_states: LruCache::new(default_max_sources()),
+                timestamped_states: LruCache::new(default_max_sources()),
                 global_pending_queries: if conf.history.is_some() { 1 } else { 0 },
                 session: conf.session.downgrade(),
                 period: retransmission.as_ref().and_then(|r| r.periodic_queries),
@@ -963,6 +996,8 @@ impl<Handler> AdvancedSubscriber<Handler> {
                 let mut states = statesref.lock().unwrap();
                 states.callback.take();
                 states.miss_handlers.clear();
+                states.sequenced_states.clear();
+                states.timestamped_states.clear();
             }
         };
 
@@ -1592,8 +1627,10 @@ impl Drop for InitialRepliesHandler {
                     source_id,
                     &states.miss_handlers,
                 );
-                state.periodic_task =
-                    spawn_periodic_queries(&self.statesref, states.period, *source_id);
+                if state.periodic_task.is_none() {
+                    state.periodic_task =
+                        spawn_periodic_queries(&self.statesref, states.period, *source_id);
+                }
             }
             for (_, state) in states.timestamped_states.iter_mut() {
                 flush_timestamped_source(state, states.callback.as_ref());
@@ -1949,5 +1986,264 @@ impl IntoFuture for SampleMissListenerBuilder<'_, Callback<Miss>, true> {
     #[zenoh_macros::unstable]
     fn into_future(self) -> Self::IntoFuture {
         std::future::ready(self.wait())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    use zenoh::sample::{SampleBuilder, SourceInfo};
+
+    use super::*;
+    use crate::AdvancedSubscriberBuilderExt;
+
+    fn offline_config() -> zenoh::Config {
+        let mut cfg = zenoh::Config::default();
+        cfg.scouting.multicast.set_enabled(Some(false)).unwrap();
+        cfg.scouting.gossip.set_enabled(Some(false)).unwrap();
+        cfg.listen.endpoints.set(vec![]).unwrap();
+        cfg.connect.endpoints.set(vec![]).unwrap();
+        let _ = cfg.set_mode(Some(zenoh::config::WhatAmI::Peer));
+        cfg
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn bounded_per_source_states_evicts_alive_entries_and_cancels_tasks() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let session = zenoh::open(offline_config()).await.unwrap();
+            let sub = session
+                .declare_subscriber("test/issue3014/bounded")
+                .history(HistoryConfig::default().detect_late_publishers())
+                .recovery(RecoveryConfig::default().periodic_queries(Duration::from_secs(60)))
+                .query_timeout(Duration::from_millis(100))
+                .callback(|_| {})
+                .await
+                .unwrap();
+
+            let active_tasks = Arc::new(AtomicUsize::new(0));
+            struct DropCounter(Arc<AtomicUsize>);
+            impl Drop for DropCounter {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
+
+            let zid = session.zid();
+            let key = KeyExpr::try_from("test/issue3014/bounded").unwrap();
+            let total_sources = DEFAULT_MAX_SOURCES + 256;
+
+            for eid in 1..=(total_sources as u32) {
+                let source_id = EntityGlobalId::new(zid, eid);
+                let sample: Sample = SampleBuilder::put(key.clone(), "v")
+                    .source_info(Some(SourceInfo::new(source_id, 1)))
+                    .into();
+                let mut guard = sub.statesref.lock().unwrap();
+                let new = handle_sample(&mut guard, sample);
+                if let Some(state) = guard.sequenced_states.get_mut(&source_id) {
+                    // Simulate remote liveliness token marking every source alive
+                    state.alive = true;
+                    if new {
+                        active_tasks.fetch_add(1, Ordering::SeqCst);
+                        let counter = DropCounter(active_tasks.clone());
+                        state.periodic_task =
+                            Some(AbortOnDropHandle::new(tokio::spawn(async move {
+                                let _guard = counter;
+                                std::future::pending::<()>().await;
+                            })));
+                    }
+                }
+            }
+
+            for i in 1..=(total_sources as u64) {
+                let mut bytes = [0u8; 16];
+                bytes[..8].copy_from_slice(&i.to_le_bytes());
+                let id = ID::try_from(&bytes[..]).unwrap();
+                let ts = Timestamp::new(uhlc::NTP64(i), id);
+                let sample: Sample = SampleBuilder::put(key.clone(), "v").timestamp(ts).into();
+                let mut guard = sub.statesref.lock().unwrap();
+                handle_sample(&mut guard, sample);
+            }
+
+            // Wait briefly for aborted tasks to execute their Drop guards
+            for _ in 0..50 {
+                if active_tasks.load(Ordering::SeqCst) <= DEFAULT_MAX_SOURCES {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+
+            let (seq_len, ts_len) = {
+                let guard = sub.statesref.lock().unwrap();
+                (guard.sequenced_states.len(), guard.timestamped_states.len())
+            };
+            let live_tasks = active_tasks.load(Ordering::SeqCst);
+
+            assert_eq!(seq_len, DEFAULT_MAX_SOURCES);
+            assert_eq!(ts_len, DEFAULT_MAX_SOURCES);
+            assert_eq!(live_tasks, DEFAULT_MAX_SOURCES);
+
+            // Dropping the subscriber must abort all remaining per-source tasks
+            drop(sub);
+            for _ in 0..50 {
+                if active_tasks.load(Ordering::SeqCst) == 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(active_tasks.load(Ordering::SeqCst), 0);
+
+            session.close().await.unwrap();
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn gc_evicts_expired_and_bounds_sleep_interval() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let mut cache: LruCache<u32, SourceState<WrappingSn>> =
+                LruCache::new(NonZeroUsize::new(4).unwrap());
+            let retention = Duration::from_millis(50);
+            let expired_time = Instant::now();
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            let now = Instant::now();
+
+            let active_tasks = Arc::new(AtomicUsize::new(0));
+            struct DropCounter(Arc<AtomicUsize>);
+            impl Drop for DropCounter {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
+
+            // Entry 1: expired and not alive -> must be reclaimed and its task aborted
+            active_tasks.fetch_add(1, Ordering::SeqCst);
+            let counter1 = DropCounter(active_tasks.clone());
+            cache.put(
+                1,
+                SourceState {
+                    latest_access: expired_time,
+                    alive: false,
+                    periodic_task: Some(AbortOnDropHandle::new(tokio::spawn(async move {
+                        let _guard = counter1;
+                        std::future::pending::<()>().await;
+                    }))),
+                    ..Default::default()
+                },
+            );
+
+            // Entry 2: expired but alive -> kept by GC, latest_access refreshed
+            cache.put(
+                2,
+                SourceState {
+                    latest_access: expired_time,
+                    alive: true,
+                    ..Default::default()
+                },
+            );
+
+            // Entry 3: recent and not alive -> kept
+            cache.put(
+                3,
+                SourceState {
+                    latest_access: now,
+                    alive: false,
+                    ..Default::default()
+                },
+            );
+
+            let oldest = garbage_collect(&mut cache, retention, now);
+            assert!(
+                cache.peek(&1).is_none(),
+                "expired non-alive entry must be evicted"
+            );
+            assert!(
+                cache.peek(&2).is_some(),
+                "alive entry should remain until LRU eviction"
+            );
+            assert!(cache.peek(&3).is_some(), "recent entry should remain");
+            assert_eq!(oldest, now);
+
+            for _ in 0..50 {
+                if active_tasks.load(Ordering::SeqCst) == 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(active_tasks.load(Ordering::SeqCst), 0);
+
+            // Verify GC sleep deadline is bounded by MAX_GC_INTERVAL and never overflows on Duration::MAX
+            let deadline_huge = next_gc_sleep_until(now, now, Duration::MAX);
+            assert!(deadline_huge <= now + MAX_GC_INTERVAL);
+            let deadline_hour = next_gc_sleep_until(now, now, Duration::from_secs(3600));
+            assert!(deadline_hour <= now + MAX_GC_INTERVAL);
+            let deadline_short = next_gc_sleep_until(now, now, Duration::from_millis(50));
+            assert_eq!(deadline_short, now + Duration::from_millis(50));
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn periodic_queries_do_not_leak_state_on_subscriber_drop() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let session = zenoh::open(offline_config()).await.unwrap();
+            let sub = session
+                .declare_subscriber("test/issue3014/no_cycle")
+                .history(HistoryConfig::default().detect_late_publishers())
+                .recovery(RecoveryConfig::default().periodic_queries(Duration::from_secs(60)))
+                .query_timeout(Duration::from_millis(100))
+                .callback(|_| {})
+                .await
+                .unwrap();
+
+            let weak_state = Arc::downgrade(&sub.statesref);
+            let zid = session.zid();
+            let key = KeyExpr::try_from("test/issue3014/no_cycle").unwrap();
+
+            for eid in 1..=(DEFAULT_MAX_SOURCES as u32 + 64) {
+                let source_id = EntityGlobalId::new(zid, eid);
+                let sample: Sample = SampleBuilder::put(key.clone(), "v")
+                    .source_info(Some(SourceInfo::new(source_id, 1)))
+                    .into();
+                let mut guard = sub.statesref.lock().unwrap();
+                let new = handle_sample(&mut guard, sample);
+                let period = guard.period;
+                if let Some(state) = guard.sequenced_states.get_mut(&source_id) {
+                    state.alive = true;
+                    if new {
+                        state.periodic_task =
+                            spawn_periodic_queries(&sub.statesref, period, source_id);
+                    }
+                }
+            }
+
+            {
+                let guard = sub.statesref.lock().unwrap();
+                assert_eq!(guard.sequenced_states.len(), DEFAULT_MAX_SOURCES);
+            }
+
+            drop(sub);
+
+            // Wait briefly for any in-flight InitialRepliesHandler / callbacks to settle
+            for _ in 0..50 {
+                if weak_state.upgrade().is_none() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(
+                weak_state.upgrade().is_none(),
+                "State leaked after dropping AdvancedSubscriber (strong reference cycle in periodic_queries)"
+            );
+
+            session.close().await.unwrap();
+        })
+        .await
+        .expect("test timed out");
     }
 }
