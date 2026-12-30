@@ -302,7 +302,19 @@ impl ConfigDiff {
         diffs
     }
 }
+/// Removes all `private` values, as documented for the plugins' configuration.
+fn sift_privates(value: &mut Value) {
+    match value {
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
+        Value::Array(a) => a.iter_mut().for_each(sift_privates),
+        Value::Object(o) => {
+            o.remove("private");
+            o.values_mut().for_each(sift_privates);
+        }
+    }
+}
 impl VolumeConfig {
+    /// Returns the configuration for the admin space, without its `private` values.
     pub fn to_json_value(&self) -> Value {
         let mut result: Map<String, Value> = (&self.rest).into();
         if let Some(paths) = &self.paths {
@@ -314,7 +326,9 @@ impl VolumeConfig {
         if !self.required {
             result.insert("__required__".into(), Value::Bool(false));
         }
-        Value::Object(result)
+        let mut result = Value::Object(result);
+        sift_privates(&mut result);
+        result
     }
     pub fn name(&self) -> &str {
         &self.name
@@ -407,6 +421,7 @@ impl StorageConfig {
     pub fn name(&self) -> &str {
         &self.name
     }
+    /// Returns the configuration for the admin space, without its `private` values.
     pub fn to_json_value(&self) -> Value {
         let mut result = serde_json::Map::new();
         result.insert("key_expr".into(), Value::String(self.key_expr.to_string()));
@@ -425,7 +440,9 @@ impl StorageConfig {
                 _ => unreachable!(),
             },
         );
-        Value::Object(result)
+        let mut result = Value::Object(result);
+        sift_privates(&mut result);
+        result
     }
     fn try_from<V: AsObject>(plugin_name: &str, storage_name: &str, config: &V) -> ZResult<Self> {
         let config = config.as_object().ok_or_else(|| {
