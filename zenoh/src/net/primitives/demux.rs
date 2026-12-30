@@ -90,7 +90,7 @@ impl InterceptorContext for DeMuxContext<'_> {
             if let Some(wire_expr) = msg.wire_expr() {
                 if let Some(prefix) = self.prefix(msg) {
                     self.expr
-                        .set(prefix.expr().to_string() + wire_expr.suffix.as_ref())
+                        .set(prefix.expr_with_suffix(wire_expr.suffix.as_ref()))
                         .ok();
                 }
             }

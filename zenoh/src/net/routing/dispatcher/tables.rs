@@ -80,12 +80,10 @@ impl<'a> RoutingExpr<'a> {
 
     fn compute_key_expr(&self) -> Option<Cow<'a, keyexpr>> {
         let full_expr = match self.resource().as_ref() {
-            Some(res) => res
-                .keyexpr()
-                .ok_or_else(|| keyexpr::new("").unwrap_err())
-                .map(Cow::Borrowed),
-            None => [self.prefix.expr(), self.suffix]
-                .concat()
+            Some(res) => res.keyexpr().ok_or_else(|| keyexpr::new("").unwrap_err()),
+            None => self
+                .prefix
+                .expr_with_suffix(self.suffix)
                 .try_into()
                 .map(Cow::Owned),
         };
@@ -114,7 +112,7 @@ impl<'a> RoutingExpr<'a> {
         if self.prefix.parent.is_none() {
             self.suffix.starts_with(admin_prefix)
         } else {
-            self.prefix.expr().starts_with(admin_prefix)
+            self.prefix.is_admin()
         }
     }
 }

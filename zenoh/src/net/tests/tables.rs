@@ -1084,3 +1084,271 @@ fn big_key_expr() {
     res.get_best_key("/a", face.state.id + 1);
     Resource::get_matches(&face.tables.tables.read().unwrap().data, &key_expr);
 }
+
+#[test]
+fn deep_key_expr_linear_memory() {
+    let router = new_router();
+    let primitives = Arc::new(DummyPrimitives {});
+    let face = router.new_session(primitives);
+    let segments = 24_500usize;
+    let key_expr = KeyExpr::new(vec!["a/"; segments - 1].concat() + "a").unwrap();
+    assert_eq!(key_expr.len(), 48_999);
+    let wire_expr = WireExpr::from(&**key_expr);
+    register_expr(&router.tables, &mut face.state.clone(), 1, &wire_expr);
+
+    let root = zread!(router.tables.tables).data._get_root().clone();
+    let mut stack = vec![root.clone()];
+    let mut node_count = 0usize;
+    let mut total_suffix_bytes = 0usize;
+    while let Some(node) = stack.pop() {
+        node_count += 1;
+        total_suffix_bytes += node.suffix().len();
+        for c in node.children.iter() {
+            stack.push((**c).clone());
+        }
+    }
+    assert_eq!(node_count, segments + 1);
+    assert_eq!(total_suffix_bytes, key_expr.len());
+
+    {
+        let res = Resource::get_resource(&root, &key_expr).unwrap();
+        assert_eq!(res.expr().as_ref(), key_expr.as_str());
+        assert_eq!(res.keyexpr().unwrap().as_str(), key_expr.as_str());
+    }
+
+    // Clean up on a bounded stack too
+    unregister_expr(&router.tables, &mut face.state.clone(), 1);
+    assert!(root.children.is_empty());
+}
+
+#[test]
+fn deep_key_expr_chained_declare_linear_memory() {
+    // Also verify chained DeclareKeyExpr (scope = prev_id, suffix = "/a") stays O(N)
+    // and cleans up without stack overflow.
+    std::thread::Builder::new()
+        .name("deep-chained-expr".into())
+        .stack_size(2 * 1024 * 1024)
+        .spawn(|| {
+            let router = new_router();
+            let primitives = Arc::new(DummyPrimitives {});
+            let face = router.new_session(primitives);
+            let depth = 5_000u16;
+            register_expr(&router.tables, &mut face.state.clone(), 1, &"a".into());
+            for id in 2..=depth {
+                let expr = WireExpr::from(id - 1).with_suffix("/a");
+                register_expr(&router.tables, &mut face.state.clone(), id, &expr);
+            }
+            let root = zread!(router.tables.tables).data._get_root().clone();
+            let mut stack = vec![root.clone()];
+            let mut total_suffix_bytes = 0usize;
+            while let Some(node) = stack.pop() {
+                total_suffix_bytes += node.suffix().len();
+                for c in node.children.iter() {
+                    stack.push((**c).clone());
+                }
+            }
+            let expected_len = (depth as usize) * 2 - 1;
+            assert_eq!(total_suffix_bytes, expected_len);
+
+            // Undeclare in reverse order so each step cleans cleanly
+            for id in (1..=depth).rev() {
+                unregister_expr(&router.tables, &mut face.state.clone(), id);
+            }
+            assert!(root.children.is_empty());
+
+            // Now re-declare chained DeclareKeyExpr and disconnect via send_close()
+            // WITHOUT reverse-order undeclare; all resources must still be cleaned.
+            let face2 = router.new_session(Arc::new(DummyPrimitives {}));
+            register_expr(&router.tables, &mut face2.state.clone(), 1, &"a".into());
+            for id in 2..=depth {
+                let expr = WireExpr::from(id - 1).with_suffix("/a");
+                register_expr(&router.tables, &mut face2.state.clone(), id, &expr);
+            }
+            face2.send_close();
+            assert!(
+                root.children.is_empty(),
+                "face.send_close() leaked chained DeclareKeyExpr resources"
+            );
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn deep_key_expr_clean_no_stack_overflow() {
+    std::thread::Builder::new()
+        .name("rx-0-clean".into())
+        .stack_size(2 * 1024 * 1024)
+        .spawn(|| {
+            let router = new_router();
+            let primitives = Arc::new(DummyPrimitives {});
+            let face = router.new_session(primitives);
+            let segments = 24_500usize;
+            let key_expr = KeyExpr::new(vec!["a/"; segments - 1].concat() + "a").unwrap();
+            let wire_expr = WireExpr::from(&**key_expr);
+
+            // Test register_expr / unregister_expr cleanup
+            register_expr(&router.tables, &mut face.state.clone(), 1, &wire_expr);
+            unregister_expr(&router.tables, &mut face.state.clone(), 1);
+            let root = zread!(router.tables.tables).data._get_root().clone();
+            assert!(root.children.is_empty());
+
+            // Test subscriber declare / undeclare cleanup
+            face.declare_subscriber(
+                0,
+                &wire_expr,
+                &SubscriberInfo,
+                NodeId::default(),
+                &mut |p, m| {
+                    m.with_mut(|m| {
+                        p.send_declare(m);
+                    });
+                },
+            );
+            assert!(Resource::get_resource(&root, &key_expr).is_some());
+            face.undeclare_subscriber(0, &WireExpr::empty(), NodeId::default(), &mut |p, m| {
+                m.with_mut(|m| {
+                    p.send_declare(m);
+                });
+            });
+            assert!(root.children.is_empty());
+
+            // Test subscriber with wildcard in the middle + face close cleanup
+            let wild_expr =
+                KeyExpr::new(vec!["a/"; 2_000].concat() + "*/" + &vec!["b/"; 2_000].concat() + "b")
+                    .unwrap();
+            let wild_wire = WireExpr::from(&**wild_expr);
+            face.declare_subscriber(
+                1,
+                &wild_wire,
+                &SubscriberInfo,
+                NodeId::default(),
+                &mut |p, m| {
+                    m.with_mut(|m| {
+                        p.send_declare(m);
+                    });
+                },
+            );
+            let wild_res = Resource::get_resource(&root, &wild_expr).unwrap();
+            let (nw_prefix, nw_suffix) = Resource::nonwild_prefix(&wild_res);
+            assert_eq!(
+                nw_prefix.unwrap().expr().as_ref(),
+                vec!["a/"; 1_999].concat() + "a"
+            );
+            assert_eq!(
+                nw_suffix,
+                "/*/".to_string() + &vec!["b/"; 2_000].concat() + "b"
+            );
+            drop(wild_res);
+            face.send_close();
+            assert!(root.children.is_empty());
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn deep_key_expr_close_and_drop_no_stack_overflow() {
+    std::thread::Builder::new()
+        .name("rx-0-close-drop".into())
+        .stack_size(2 * 1024 * 1024)
+        .spawn(|| {
+            let segments = 24_500usize;
+            let key_expr = KeyExpr::new(vec!["a/"; segments - 1].concat() + "a").unwrap();
+            let wire_expr = WireExpr::from(&**key_expr);
+
+            // 1. Test Resource::close on a deep tree
+            {
+                let router = new_router();
+                let primitives = Arc::new(DummyPrimitives {});
+                let face = router.new_session(primitives);
+                register_expr(&router.tables, &mut face.state.clone(), 1, &wire_expr);
+                let mut root = zwrite!(router.tables.tables).data._get_root().clone();
+                root.close();
+                assert!(root.children.is_empty());
+            }
+
+            // 2. Test direct Drop of a deep parent chain (without clean/close)
+            {
+                let router = new_router();
+                let primitives = Arc::new(DummyPrimitives {});
+                let face = router.new_session(primitives);
+                register_expr(&router.tables, &mut face.state.clone(), 1, &wire_expr);
+                let root = zread!(router.tables.tables).data._get_root().clone();
+                let leaf = Resource::get_resource(&root, &key_expr).unwrap();
+                // Break only child links so `leaf` exclusively owns the 24,500-node parent chain.
+                let mut cur = root.clone();
+                loop {
+                    let next = zenoh_sync::get_mut_unchecked(&mut cur)
+                        .children
+                        .drain()
+                        .next();
+                    match next {
+                        Some(child) => cur = (*child).clone(),
+                        None => break,
+                    }
+                }
+                drop(cur);
+                // Also drop face's remote_mappings so `leaf` is the sole strong owner.
+                zenoh_sync::get_mut_unchecked(&mut face.state.clone())
+                    .remote_mappings
+                    .clear();
+                // Now dropping `leaf` exercises `impl Drop for Resource` down 24,500 parents.
+                drop(leaf);
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn resource_eq_hash_debug_across_trees() {
+    use std::collections::HashSet;
+
+    let router1 = new_router();
+    let router2 = new_router();
+    let face1 = router1.new_session(Arc::new(DummyPrimitives {}));
+    let face2 = router2.new_session(Arc::new(DummyPrimitives {}));
+
+    let root1 = zread!(router1.tables.tables).data._get_root().clone();
+    let root2 = zread!(router2.tables.tables).data._get_root().clone();
+    assert_eq!(root1, root2);
+    assert_eq!(format!("{root1:?}"), "");
+
+    let deep = KeyExpr::new(vec!["a/"; 500].concat() + "b").unwrap();
+    let other = KeyExpr::new(vec!["a/"; 500].concat() + "c").unwrap();
+    for (ke, id) in [("single", 1), (deep.as_str(), 2), (other.as_str(), 3)] {
+        register_expr(&router1.tables, &mut face1.state.clone(), id, &ke.into());
+        register_expr(&router2.tables, &mut face2.state.clone(), id, &ke.into());
+    }
+
+    let r1_single = Resource::get_resource(&root1, "single").unwrap();
+    let r2_single = Resource::get_resource(&root2, "single").unwrap();
+    let r1_deep = Resource::get_resource(&root1, &deep).unwrap();
+    let r2_deep = Resource::get_resource(&root2, &deep).unwrap();
+    let r1_other = Resource::get_resource(&root1, &other).unwrap();
+
+    assert_eq!(r1_single, r2_single);
+    assert_eq!(r1_deep, r2_deep);
+    assert_ne!(r1_deep, r1_other);
+    assert_eq!(format!("{r1_single:?}"), "single");
+    assert_eq!(format!("{r1_deep:?}"), deep.as_str());
+
+    let mut set = HashSet::new();
+    set.insert(r1_single.clone());
+    set.insert(r1_deep.clone());
+    assert!(set.contains(&r2_single));
+    assert!(set.contains(&r2_deep));
+    assert!(!set.contains(&r1_other));
+
+    drop((r1_single, r2_single, r1_deep, r2_deep, r1_other, set));
+    for id in 1..=3 {
+        unregister_expr(&router1.tables, &mut face1.state.clone(), id);
+        unregister_expr(&router2.tables, &mut face2.state.clone(), id);
+    }
+    assert!(root1.children.is_empty());
+    assert!(root2.children.is_empty());
+}

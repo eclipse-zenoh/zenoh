@@ -711,7 +711,7 @@ impl LocalResourceInfoTrait<Arc<Resource>> for QueryableInfoType {
 
         let other_complete = if other_val.complete {
             if let (Some(self_ke), Some(other_ke)) = (self_res.keyexpr(), other_res.keyexpr()) {
-                other_ke.includes(self_ke)
+                other_ke.includes(&self_ke)
             } else {
                 false
             }

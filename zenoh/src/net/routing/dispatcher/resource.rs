@@ -14,15 +14,16 @@
 use std::{
     any::Any,
     borrow::{Borrow, Cow},
-    collections::VecDeque,
+    collections::{hash_map::RandomState, VecDeque},
     convert::TryInto,
     fmt::Debug,
-    hash::{Hash, Hasher},
+    hash::{BuildHasher, Hash, Hasher},
     ops::{Deref, DerefMut},
-    sync::{Arc, RwLock, Weak},
+    sync::{Arc, OnceLock, RwLock, Weak},
 };
 
 use zenoh_collections::{IntHashMap, IntHashSet, SingleOrBoxHashSet};
+use zenoh_keyexpr::OwnedKeyExpr;
 use zenoh_protocol::{
     core::{key_expr::keyexpr, ExprId, Region, WireExpr},
     network::{
@@ -176,7 +177,7 @@ impl InterceptorCache {
     ) -> Option<InterceptorCacheValueType> {
         self.0
             .value(interceptor.version, || {
-                interceptor.compute_keyexpr_cache(resource.keyexpr()?)
+                interceptor.compute_keyexpr_cache(&resource.keyexpr()?)
             })
             .ok()
     }
@@ -370,10 +371,25 @@ impl HatResourceContext {
     }
 }
 
+static RESOURCE_HASH_BUILDER: OnceLock<RandomState> = OnceLock::new();
+
+#[inline]
+fn resource_hash(parent_hash: u64, suffix: &str) -> u64 {
+    let mut hasher = RESOURCE_HASH_BUILDER
+        .get_or_init(RandomState::new)
+        .build_hasher();
+    parent_hash.hash(&mut hasher);
+    suffix.hash(&mut hasher);
+    hasher.finish()
+}
+
 pub struct Resource {
     pub(crate) parent: Option<Arc<Resource>>,
-    pub(crate) expr: String,
-    pub(crate) suffix: usize,
+    pub(crate) suffix: Box<str>,
+    expr_len: usize,
+    hash: u64,
+    #[cfg(feature = "stats")]
+    is_admin: bool,
     pub(crate) nonwild_prefix: Option<Arc<Resource>>,
     pub(crate) children: SingleOrBoxHashSet<Child>,
     pub(crate) ctx: Option<Box<ResourceContext>>,
@@ -382,7 +398,25 @@ pub struct Resource {
 
 impl PartialEq for Resource {
     fn eq(&self, other: &Self) -> bool {
-        self.expr() == other.expr()
+        if std::ptr::eq(self, other) {
+            return true;
+        }
+        if self.hash != other.hash || self.expr_len != other.expr_len {
+            return false;
+        }
+        let mut a = Some(self);
+        let mut b = Some(other);
+        while let (Some(ra), Some(rb)) = (a, b) {
+            if std::ptr::eq(ra, rb) {
+                return true;
+            }
+            if ra.suffix != rb.suffix {
+                return false;
+            }
+            a = ra.parent.as_deref();
+            b = rb.parent.as_deref();
+        }
+        a.is_none() && b.is_none()
     }
 }
 impl Eq for Resource {}
@@ -393,13 +427,41 @@ impl Eq for Resource {}
 // as Clippy will not warn about its usage in sets/maps.
 impl Hash for Resource {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.expr().hash(state);
+        self.hash.hash(state);
     }
 }
 
 impl Debug for Resource {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.expr())
+        f.write_str(&self.expr())
+    }
+}
+
+impl Drop for Resource {
+    fn drop(&mut self) {
+        // Iteratively break ancestor/descendant chains so dropping a deep Resource tree
+        // never overflows the stack via recursive Arc<Resource> drops.
+        let mut stack = Vec::new();
+        self.ctx.take();
+        if let Some(parent) = self.parent.take() {
+            stack.push(parent);
+        }
+        if let Some(nonwild_prefix) = self.nonwild_prefix.take() {
+            stack.push(nonwild_prefix);
+        }
+        stack.extend(self.children.drain().map(|c| c.0));
+        while let Some(node) = stack.pop() {
+            if let Some(mut res) = Arc::into_inner(node) {
+                res.ctx.take();
+                if let Some(parent) = res.parent.take() {
+                    stack.push(parent);
+                }
+                if let Some(nonwild_prefix) = res.nonwild_prefix.take() {
+                    stack.push(nonwild_prefix);
+                }
+                stack.extend(res.children.drain().map(|c| c.0));
+            }
+        }
     }
 }
 
@@ -453,10 +515,18 @@ impl Resource {
             Some(prefix) => Some(prefix.clone()),
         };
 
+        #[cfg(feature = "stats")]
+        let is_admin = parent.is_admin
+            || (parent.expr_len == 0 && suffix.starts_with("@/"))
+            || (parent.expr_len == 1 && &*parent.suffix == "@" && suffix.starts_with('/'));
+
         Resource {
             parent: Some(parent.clone()),
-            expr: parent.expr.clone() + suffix,
-            suffix: parent.expr.len(),
+            suffix: Box::from(suffix),
+            expr_len: parent.expr_len + suffix.len(),
+            hash: resource_hash(parent.hash, suffix),
+            #[cfg(feature = "stats")]
+            is_admin,
             nonwild_prefix,
             children: SingleOrBoxHashSet::new(),
             ctx: context.map(Box::new),
@@ -464,21 +534,81 @@ impl Resource {
         }
     }
 
-    pub fn expr(&self) -> &str {
-        &self.expr
+    pub(crate) fn expr_with_suffix(&self, extra_suffix: &str) -> String {
+        let total_len = self.expr_len + extra_suffix.len();
+        let mut buf = vec![0u8; total_len];
+        let mut pos = total_len - extra_suffix.len();
+        buf[pos..].copy_from_slice(extra_suffix.as_bytes());
+        let mut cur = Some(self);
+        while let Some(res) = cur {
+            let bytes = res.suffix.as_bytes();
+            pos -= bytes.len();
+            buf[pos..pos + bytes.len()].copy_from_slice(bytes);
+            cur = res.parent.as_deref();
+        }
+        if pos != 0 {
+            buf.drain(..pos);
+        }
+        // SAFETY: `buf` contains only valid UTF-8 bytes copied from `&str` slices.
+        unsafe { String::from_utf8_unchecked(buf) }
     }
 
-    pub fn keyexpr(&self) -> Option<&keyexpr> {
+    fn expr_since(&self, ancestor: &Resource, extra_suffix: &str) -> String {
+        debug_assert!(self.expr_len >= ancestor.expr_len);
+        let total_len = self.expr_len.saturating_sub(ancestor.expr_len) + extra_suffix.len();
+        let mut buf = vec![0u8; total_len];
+        let mut pos = total_len - extra_suffix.len();
+        buf[pos..].copy_from_slice(extra_suffix.as_bytes());
+        let mut cur = Some(self);
+        while let Some(res) = cur {
+            if std::ptr::eq(res, ancestor) {
+                break;
+            }
+            let bytes = res.suffix.as_bytes();
+            pos -= bytes.len();
+            buf[pos..pos + bytes.len()].copy_from_slice(bytes);
+            cur = res.parent.as_deref();
+        }
+        debug_assert_eq!(pos, 0);
+        if pos != 0 {
+            buf.drain(..pos);
+        }
+        // SAFETY: `buf` contains only valid UTF-8 bytes copied from `&str` slices.
+        unsafe { String::from_utf8_unchecked(buf) }
+    }
+
+    pub fn expr(&self) -> Cow<'_, str> {
+        if self.expr_len == self.suffix.len() {
+            Cow::Borrowed(&self.suffix)
+        } else {
+            Cow::Owned(self.expr_with_suffix(""))
+        }
+    }
+
+    pub fn keyexpr(&self) -> Option<Cow<'_, keyexpr>> {
         if self.parent.is_none() {
             None
+        } else if self.expr_len == self.suffix.len() {
+            // SAFETY: non-root resources are valid keyexprs
+            Some(Cow::Borrowed(unsafe {
+                keyexpr::from_str_unchecked(&self.suffix)
+            }))
         } else {
             // SAFETY: non-root resources are valid keyexprs
-            unsafe { Some(keyexpr::from_str_unchecked(&self.expr)) }
+            Some(Cow::Owned(unsafe {
+                OwnedKeyExpr::from_string_unchecked(self.expr_with_suffix(""))
+            }))
         }
     }
 
     pub fn suffix(&self) -> &str {
-        &self.expr[self.suffix..]
+        &self.suffix
+    }
+
+    #[cfg(feature = "stats")]
+    #[inline(always)]
+    pub(crate) fn is_admin(&self) -> bool {
+        self.is_admin
     }
 
     #[inline(always)]
@@ -507,13 +637,13 @@ impl Resource {
         match &res.nonwild_prefix {
             None => (Some(res.clone()), "".to_string()),
             Some(nonwild_prefix) => {
-                if !nonwild_prefix.expr().is_empty() {
+                if nonwild_prefix.expr_len > 0 {
                     (
                         Some(nonwild_prefix.clone()),
-                        res.expr[nonwild_prefix.expr.len()..].to_string(),
+                        res.expr_since(nonwild_prefix, ""),
                     )
                 } else {
-                    (None, res.expr().to_string())
+                    (None, res.expr().into_owned())
                 }
             }
         }
@@ -522,8 +652,11 @@ impl Resource {
     pub fn root() -> Arc<Resource> {
         Arc::new(Resource {
             parent: None,
-            expr: String::from(""),
-            suffix: 0,
+            suffix: Box::from(""),
+            expr_len: 0,
+            hash: 0,
+            #[cfg(feature = "stats")]
+            is_admin: false,
             nonwild_prefix: None,
             children: SingleOrBoxHashSet::new(),
             ctx: None,
@@ -533,51 +666,74 @@ impl Resource {
 
     #[tracing::instrument(level = "trace")]
     pub fn clean(res: &mut Arc<Resource>) {
-        let mut resclone = res.clone();
-        let mutres = get_mut_unchecked(&mut resclone);
-        if let Some(ref mut parent) = mutres.parent {
-            tracing::trace!(strong_count = Arc::strong_count(res));
-            if Arc::strong_count(res) <= 3 && res.children.is_empty() {
-                // consider only childless resource held by only one external object (+ 1 strong count for resclone, + 1 strong count for res.parent to a total of 3 )
-                tracing::debug!("Unregister resource {}", res.expr());
-                if let Some(context) = mutres.ctx.as_mut() {
+        // On the initial node, `res` (caller) + `current` (local clone) + `parent.children`
+        // account for up to 3 strong references. Once we detach `parent` from a cleaned node
+        // and advance `current = parent`, only `current` + `grandparent.children` account for
+        // up to 2 strong references.
+        let mut current = res.clone();
+        let mut max_strong_count = 3;
+        loop {
+            if current.parent.is_none() {
+                break;
+            }
+            let strong_count = Arc::strong_count(&current);
+            tracing::trace!(strong_count);
+            if strong_count > max_strong_count || !current.children.is_empty() {
+                break;
+            }
+            // Consider only childless resources held by no other external object.
+            if current.ctx.is_some() || !current.face_ctxs.is_empty() {
+                tracing::debug!("Unregister resource {}", current.expr());
+            }
+            let current_ptr = Arc::as_ptr(&current);
+            let mut parent = {
+                let mutres = get_mut_unchecked(&mut current);
+                if let Some(mut context) = mutres.ctx.take() {
                     for match_ in &mut context.matches {
                         let mut match_ = match_.upgrade().unwrap();
-                        if !Arc::ptr_eq(&match_, res) {
+                        if !std::ptr::eq(Arc::as_ptr(&match_), current_ptr) {
                             let mutmatch = get_mut_unchecked(&mut match_);
                             if let Some(ctx) = mutmatch.ctx.as_mut() {
-                                ctx.matches
-                                    .retain(|x| !Arc::ptr_eq(&x.upgrade().unwrap(), res));
+                                ctx.matches.retain(|x| {
+                                    !std::ptr::eq(Arc::as_ptr(&x.upgrade().unwrap()), current_ptr)
+                                });
                             }
                         }
                     }
                 }
                 mutres.nonwild_prefix.take();
-                {
-                    get_mut_unchecked(parent).children.remove(res.suffix());
-                }
-                Resource::clean(parent);
-            }
+                mutres.parent.take().unwrap()
+            };
+            get_mut_unchecked(&mut parent)
+                .children
+                .remove(current.suffix());
+            current = parent;
+            max_strong_count = 2;
         }
     }
 
     pub fn close(self: &mut Arc<Resource>) {
-        let r = get_mut_unchecked(self);
-        for mut c in r.children.drain() {
-            Self::close(&mut c);
+        let mut stack = vec![self.clone()];
+        while let Some(mut node) = stack.pop() {
+            let r = get_mut_unchecked(&mut node);
+            stack.extend(r.children.drain().map(|c| c.0));
+            r.parent.take();
+            r.nonwild_prefix.take();
+            r.ctx.take();
+            r.face_ctxs.clear();
         }
-        r.parent.take();
-        r.nonwild_prefix.take();
-        r.ctx.take();
-        r.face_ctxs.clear();
     }
 
     #[cfg(test)]
     pub fn print_tree(from: &Arc<Resource>) -> String {
-        let mut result = from.expr().to_string();
-        result.push('\n');
-        for child in from.children.iter() {
-            result.push_str(&Resource::print_tree(child));
+        let mut result = String::new();
+        let mut stack = vec![from.as_ref()];
+        while let Some(node) = stack.pop() {
+            result.push_str(&node.expr());
+            result.push('\n');
+            for child in node.children.iter() {
+                stack.push(child.as_ref());
+            }
         }
         result
     }
@@ -659,7 +815,7 @@ impl Resource {
     #[inline]
     pub fn decl_key(res: &Arc<Resource>, face: &mut Arc<FaceState>) -> WireExpr<'static> {
         if face.is_local {
-            return res.expr().to_string().into();
+            return res.expr().into_owned().into();
         }
 
         let (nonwild_prefix, wildsuffix) = Resource::nonwild_prefix(res);
@@ -708,10 +864,10 @@ impl Resource {
                             ext_nodeid: declare::ext::NodeIdType::DEFAULT,
                             body: DeclareBody::DeclareKeyExpr(DeclareKeyExpr {
                                 id: expr_id,
-                                wire_expr: nonwild_prefix.expr().to_string().into(),
+                                wire_expr: nonwild_prefix.expr().into_owned().into(),
                             }),
                         },
-                        nonwild_prefix.expr().to_string(),
+                        nonwild_prefix.expr().into_owned(),
                     ));
                     face.update_interceptors_caches(&mut nonwild_prefix);
                     WireExpr {
@@ -720,7 +876,7 @@ impl Resource {
                         mapping: Mapping::Sender,
                     }
                 } else {
-                    res.expr().to_string().into()
+                    res.expr().into_owned().into()
                 }
             }
             None => wildsuffix.into(),
@@ -790,7 +946,7 @@ impl Resource {
         ) -> Option<WireExpr<'a>> {
             // do not use recursion as the tree may have arbitrary depth
             loop {
-                let parent_suffix = || [&prefix.expr[parent.expr.len()..], suffix].concat().into();
+                let parent_suffix = || prefix.expr_since(parent, suffix).into();
                 if let Some(wire_expr) = get_wire_expr(parent, parent_suffix, sid) {
                     return Some(wire_expr);
                 }
@@ -803,7 +959,7 @@ impl Resource {
         get_best_child_key(self, suffix, sid)
             .or_else(|| get_wire_expr(self, || suffix.into(), sid))
             .or_else(|| get_best_parent_key(self, suffix, sid, self.parent.as_ref()?))
-            .unwrap_or_else(|| [&self.expr, suffix].concat().into())
+            .unwrap_or_else(|| self.expr_with_suffix(suffix).into())
     }
 
     pub fn get_matches(tables: &TablesData, key_expr: &keyexpr) -> Vec<Weak<Resource>> {
@@ -952,9 +1108,8 @@ pub(crate) fn register_expr(
     {
         Some(mut prefix) => match face.remote_mappings.get(&expr_id) {
             Some(res) => {
-                let mut fullexpr = prefix.expr().to_string();
-                fullexpr.push_str(expr.suffix.as_ref());
-                if res.expr() != fullexpr {
+                let fullexpr = prefix.expr_with_suffix(expr.suffix.as_ref());
+                if res.expr().as_ref() != fullexpr {
                     tracing::error!(
                         "{} Resource {} remapped. Remapping unsupported!",
                         face,
@@ -973,8 +1128,7 @@ pub(crate) fn register_expr(
                     let wtables = zwrite!(tables.tables);
                     (res.unwrap(), wtables)
                 } else {
-                    let mut fullexpr = prefix.expr().to_string();
-                    fullexpr.push_str(expr.suffix.as_ref());
+                    let fullexpr = prefix.expr_with_suffix(expr.suffix.as_ref());
                     let mut matches = keyexpr::new(fullexpr.as_str())
                         .map(|ke| Resource::get_matches(&rtables.data, ke))
                         .unwrap_or_default();
@@ -1059,8 +1213,7 @@ pub(crate) fn register_expr_interest(
                     let wtables = zwrite!(tables.tables);
                     (res.unwrap(), wtables)
                 } else {
-                    let mut fullexpr = prefix.expr().to_string();
-                    fullexpr.push_str(expr.suffix.as_ref());
+                    let fullexpr = prefix.expr_with_suffix(expr.suffix.as_ref());
                     let mut matches = keyexpr::new(fullexpr.as_str())
                         .map(|ke| Resource::get_matches(&rtables.data, ke))
                         .unwrap_or_default();
@@ -1115,5 +1268,75 @@ mod tests {
             Resource::split_first_chunk("/\u{232}/\u{1F600}"),
             Some(("/\u{232}", "/\u{1F600}"))
         );
+    }
+
+    #[test]
+    fn drop_deep_chain_with_weak_refs_no_stack_overflow() {
+        use std::sync::Arc;
+
+        use crate::net::routing::dispatcher::region::RegionMap;
+
+        std::thread::Builder::new()
+            .name("drop-weak-chain".into())
+            .stack_size(2 * 1024 * 1024)
+            .spawn(|| {
+                let mut cur = Resource::root();
+                for i in 0..24_500 {
+                    let suffix = if i == 0 { "a" } else { "/a" };
+                    let mut next = Arc::new(Resource::new(&cur, suffix, None));
+                    let mut ctx = super::ResourceContext::new(
+                        RegionMap::<()>::default().map_ref(|_| unreachable!()),
+                    );
+                    // Mirror `match_resource`, which stores a self-referencing Weak<Resource>.
+                    ctx.matches.push(Arc::downgrade(&next));
+                    zenoh_sync::get_mut_unchecked(&mut next).ctx = Some(Box::new(ctx));
+                    cur = next;
+                }
+                // Dropping `cur` must iteratively free all 24,500 nodes despite weak_count > 0.
+                drop(cur);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[cfg(feature = "stats")]
+    #[test]
+    fn is_admin_prefix() {
+        use std::sync::Arc;
+
+        let root = Resource::root();
+        assert!(!root.is_admin());
+
+        let direct_at_slash = Arc::new(Resource::new(&root, "@/", None));
+        assert!(direct_at_slash.is_admin());
+        let direct_at_foo = Arc::new(Resource::new(&root, "@/foo", None));
+        assert!(direct_at_foo.is_admin());
+
+        let at = Arc::new(Resource::new(&root, "@", None));
+        assert!(!at.is_admin());
+
+        let at_foo = Arc::new(Resource::new(&at, "/foo", None));
+        assert!(at_foo.is_admin());
+
+        let at_foo_bar = Arc::new(Resource::new(&at_foo, "/bar", None));
+        assert!(at_foo_bar.is_admin());
+
+        let atfoo = Arc::new(Resource::new(&root, "@foo", None));
+        let atfoo_bar = Arc::new(Resource::new(&atfoo, "/bar", None));
+        assert!(!atfoo.is_admin());
+        assert!(!atfoo_bar.is_admin());
+
+        let foo = Arc::new(Resource::new(&root, "foo", None));
+        let foo_at = Arc::new(Resource::new(&foo, "/@", None));
+        let foo_at_bar = Arc::new(Resource::new(&foo_at, "/bar", None));
+        assert!(!foo.is_admin());
+        assert!(!foo_at.is_admin());
+        assert!(!foo_at_bar.is_admin());
+
+        let normal = Arc::new(Resource::new(&root, "a", None));
+        let normal_child = Arc::new(Resource::new(&normal, "/b", None));
+        assert!(!normal.is_admin());
+        assert!(!normal_child.is_admin());
     }
 }

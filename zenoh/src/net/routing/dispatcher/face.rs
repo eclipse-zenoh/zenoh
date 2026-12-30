@@ -275,7 +275,7 @@ impl FaceState {
             if let Some(interceptor) = interceptor.as_ref() {
                 {
                     if let Some(expr) = res.keyexpr() {
-                        let cache = interceptor.compute_keyexpr_cache(expr);
+                        let cache = interceptor.compute_keyexpr_cache(&expr);
                         get_mut_unchecked(
                             get_mut_unchecked(res).face_ctxs.get_mut(&self.id).unwrap(),
                         )
@@ -293,7 +293,7 @@ impl FaceState {
         {
             if let Some(interceptor) = interceptor.as_ref() {
                 if let Some(expr) = res.keyexpr() {
-                    let cache = interceptor.compute_keyexpr_cache(expr);
+                    let cache = interceptor.compute_keyexpr_cache(&expr);
                     get_mut_unchecked(
                         get_mut_unchecked(res).face_ctxs.get_mut(&self.id).unwrap(),
                     )
@@ -310,7 +310,7 @@ impl FaceState {
         {
             if let Some(interceptor) = interceptor.as_ref() {
                 if let Some(expr) = res.keyexpr() {
-                    let cache = interceptor.compute_keyexpr_cache(expr);
+                    let cache = interceptor.compute_keyexpr_cache(&expr);
                     get_mut_unchecked(
                         get_mut_unchecked(res).face_ctxs.get_mut(&self.id).unwrap(),
                     )
@@ -454,8 +454,7 @@ impl Face {
             drop(rtables);
             (res, self.tables.tables.write().unwrap())
         } else {
-            let mut fullexpr = prefix.expr().to_string();
-            fullexpr.push_str(expr.suffix.as_ref());
+            let fullexpr = prefix.expr_with_suffix(expr.suffix.as_ref());
             let mut matches = keyexpr::new(fullexpr.as_str())
                 .map(|ke| Resource::get_matches(&rtables.data, ke))
                 .unwrap_or_default();
@@ -532,8 +531,7 @@ impl Face {
                 drop(rtables);
                 (Some(res), self.tables.tables.write().unwrap())
             } else if make_if_unknown {
-                let mut fullexpr = prefix.expr().to_string();
-                fullexpr.push_str(expr.suffix.as_ref());
+                let fullexpr = prefix.expr_with_suffix(expr.suffix.as_ref());
                 let mut matches = keyexpr::new(fullexpr.as_str())
                     .map(|ke| Resource::get_matches(&rtables.data, ke))
                     .unwrap_or_default();
@@ -821,17 +819,15 @@ impl Primitives for Face {
             }
         }
 
-        for res in get_mut_unchecked(ctx.src_face).remote_mappings.values_mut() {
-            get_mut_unchecked(res).face_ctxs.remove(&src_fid);
-            Resource::clean(res);
+        for (_, mut res) in get_mut_unchecked(ctx.src_face).remote_mappings.drain() {
+            get_mut_unchecked(&mut res).face_ctxs.remove(&src_fid);
+            Resource::clean(&mut res);
         }
-        get_mut_unchecked(ctx.src_face).remote_mappings.clear();
 
-        for res in get_mut_unchecked(ctx.src_face).local_mappings.values_mut() {
-            get_mut_unchecked(res).face_ctxs.remove(&src_fid);
-            Resource::clean(res);
+        for (_, mut res) in get_mut_unchecked(ctx.src_face).local_mappings.drain() {
+            get_mut_unchecked(&mut res).face_ctxs.remove(&src_fid);
+            Resource::clean(&mut res);
         }
-        get_mut_unchecked(ctx.src_face).local_mappings.clear();
 
         for interest in get_mut_unchecked(ctx.src_face).local_interests.values_mut() {
             if let Some(mut res) = interest.res.take() {
