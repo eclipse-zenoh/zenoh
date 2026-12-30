@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use serde_json::json;
 
-use super::StorageConfig;
+use super::{PluginConfig, StorageConfig};
 use crate::config::ReplicaConfig;
 
 #[test]
@@ -75,4 +75,45 @@ Actual message: {err}",
             propagation_delay: Duration::from_millis(250)
         })
     );
+}
+
+#[test]
+fn test_private_values_not_in_json_value() {
+    let config = json!({
+        "volumes": {
+            "example": {
+                "url": "http://localhost",
+                "private": { "password": "secret" },
+                "nested": [{ "private": "secret", "key": "value" }],
+            },
+        },
+        "storages": {
+            "test": {
+                "key_expr": "test/**",
+                "volume": {
+                    "id": "example",
+                    "db": "test",
+                    "private": { "password": "secret" },
+                },
+            },
+        },
+    });
+    let config = PluginConfig::try_from(("test-plugin", &config)).unwrap();
+
+    let volume = &config.volumes[0];
+    assert_eq!(
+        volume.to_json_value(),
+        json!({ "url": "http://localhost", "nested": [{ "key": "value" }] })
+    );
+    // The backend still gets the private values.
+    let volume_config: serde_json::Map<String, serde_json::Value> = (&volume.rest).into();
+    assert_eq!(volume_config["private"]["password"], "secret");
+
+    let storage = &config.storages[0];
+    assert_eq!(
+        storage.to_json_value(),
+        json!({ "key_expr": "test/**", "volume": { "id": "example", "db": "test" } })
+    );
+    let storage_config: serde_json::Value = (&storage.volume_cfg).into();
+    assert_eq!(storage_config["private"]["password"], "secret");
 }
