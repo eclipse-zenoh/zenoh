@@ -80,8 +80,8 @@ impl std::fmt::Debug for Node {
 pub(crate) struct Link {
     pub(crate) transport: TransportUnicast,
     zid: ZenohIdProto,
-    mappings: VecMap<ZenohIdProto>,
-    local_mappings: VecMap<u64>,
+    mappings: HashMap<u64, ZenohIdProto>,
+    local_mappings: HashMap<u64, u64>,
 }
 
 impl Link {
@@ -90,30 +90,29 @@ impl Link {
         Link {
             transport,
             zid,
-            mappings: VecMap::new(),
-            local_mappings: VecMap::new(),
+            mappings: HashMap::new(),
+            local_mappings: HashMap::new(),
         }
     }
 
     #[inline]
     pub(crate) fn set_zid_mapping(&mut self, psid: u64, zid: ZenohIdProto) {
-        self.mappings.insert(psid.try_into().unwrap(), zid);
+        self.mappings.insert(psid, zid);
     }
 
     #[inline]
     pub(crate) fn get_zid(&self, psid: &u64) -> Option<&ZenohIdProto> {
-        self.mappings.get((*psid).try_into().unwrap())
+        self.mappings.get(psid)
     }
 
     #[inline]
     pub(crate) fn set_local_psid_mapping(&mut self, psid: u64, local_psid: u64) {
-        self.local_mappings
-            .insert(psid.try_into().unwrap(), local_psid);
+        self.local_mappings.insert(psid, local_psid);
     }
 
     #[inline]
     pub(crate) fn get_local_psid(&self, psid: &u64) -> Option<&u64> {
-        self.local_mappings.get((*psid).try_into().unwrap())
+        self.local_mappings.get(psid)
     }
 }
 
@@ -298,8 +297,10 @@ impl Network {
         let zid = node.zid;
         let idx = self.graph.add_node(node);
         for link in self.links.values_mut() {
-            if let Some((psid, _)) = link.mappings.iter().find(|(_, p)| **p == zid) {
-                link.local_mappings.insert(psid, idx.index() as u64);
+            for (&psid, p) in &link.mappings {
+                if *p == zid {
+                    link.local_mappings.insert(psid, idx.index() as u64);
+                }
             }
         }
         idx
@@ -529,14 +530,15 @@ impl Network {
             .into_iter()
             .map(|(zid, whatami, locators, sn, links, weights, is_gateway)| {
                 let mut edges = HashMap::with_capacity(links.len());
-                for i in 0..links.len() {
-                    match src_link.get_zid(&links[i]) {
+                for (i, link_psid) in links.iter().enumerate() {
+                    match src_link.get_zid(link_psid) {
                         Some(zid) => {
                             edges.insert(
                                 *zid,
                                 weights
                                     .as_ref()
-                                    .map(|w| LinkEdgeWeight::from_raw(w[i]))
+                                    .and_then(|w| w.get(i).copied())
+                                    .map(LinkEdgeWeight::from_raw)
                                     .unwrap_or_default(),
                             );
                         }
@@ -545,7 +547,7 @@ impl Network {
                                 "{} Received LinkState from {} with unknown link mapping {}",
                                 self.name,
                                 src,
-                                links[i]
+                                link_psid
                             );
                             continue;
                         }
@@ -1491,5 +1493,140 @@ mod tests {
             1,
             "node a2 in a0's graph should have `whatami.is_router()`"
         );
+    }
+
+    #[test]
+    fn test_link_psid_mapping_handles_u64_max_and_sparse_psid() {
+        use zenoh_transport::unicast::test_helpers::mock_transport_unicast;
+
+        let peer_zid = "a1".parse::<ZenohIdProto>().unwrap();
+        let mapped_zid_1 = "b1".parse::<ZenohIdProto>().unwrap();
+        let mapped_zid_2 = "b2".parse::<ZenohIdProto>().unwrap();
+        let mapped_zid_3 = "b3".parse::<ZenohIdProto>().unwrap();
+
+        let (transport, transport_guard) =
+            mock_transport_unicast(peer_zid, WhatAmI::Router, Arc::new(|_| {}));
+        mem::forget(transport_guard);
+
+        let mut link = super::Link::new(transport);
+
+        // Control: normal psid insert, lookup, overwrite
+        link.set_zid_mapping(1, mapped_zid_1);
+        assert_eq!(link.get_zid(&1), Some(&mapped_zid_1));
+        link.set_zid_mapping(1, mapped_zid_2);
+        assert_eq!(link.get_zid(&1), Some(&mapped_zid_2));
+        link.set_local_psid_mapping(1, 7);
+        assert_eq!(link.get_local_psid(&1), Some(&7));
+
+        // Edge case: psid = u64::MAX must not panic (previously triggered VecMap OOB)
+        link.set_zid_mapping(u64::MAX, mapped_zid_1);
+        assert_eq!(link.get_zid(&u64::MAX), Some(&mapped_zid_1));
+        link.set_local_psid_mapping(u64::MAX, 42);
+        assert_eq!(link.get_local_psid(&u64::MAX), Some(&42));
+
+        // Sparse psid must not cause giant allocation
+        let sparse_psid = 1_000_000_000u64;
+        link.set_zid_mapping(sparse_psid, mapped_zid_3);
+        assert_eq!(link.get_zid(&sparse_psid), Some(&mapped_zid_3));
+        link.set_local_psid_mapping(sparse_psid, 99);
+        assert_eq!(link.get_local_psid(&sparse_psid), Some(&99));
+        assert_eq!(link.get_zid(&999_999_999), None);
+    }
+
+    #[test]
+    fn test_network_link_states_handles_u64_max_and_sparse_psid() {
+        use zenoh_transport::unicast::test_helpers::mock_transport_unicast;
+
+        let r0_zid = "a0".parse::<ZenohIdProto>().unwrap();
+        let r1_zid = "a1".parse::<ZenohIdProto>().unwrap();
+        let r2_zid = "a2".parse::<ZenohIdProto>().unwrap();
+
+        let _runtime = minimal_runtime(WhatAmI::Router);
+        let mut net = Network::new(
+            "[Test]".to_string(),
+            r0_zid,
+            _runtime.clone(),
+            /* full_linkstate */ true,
+            /* gossip */ false,
+            /* gossip_multihop */ false,
+            WhatAmIMatcher::empty(),
+            AutoConnect::disabled(),
+            HashMap::new(),
+            Bound::default(),
+        );
+
+        let (transport, transport_guard) =
+            mock_transport_unicast(r1_zid, WhatAmI::Router, Arc::new(|_| {}));
+        mem::forget(transport_guard);
+        let link_id = net.add_link(transport);
+
+        // Control: empty LinkStateList
+        net.link_states(vec![], r1_zid);
+
+        let sparse_psid = 1_000_000_000u64;
+
+        // Remote uses u64::MAX and sparse psid in LinkStateList
+        net.link_states(
+            vec![
+                LinkState {
+                    psid: 1,
+                    sn: 0,
+                    zid: Some(r0_zid),
+                    whatami: Some(WhatAmI::Router),
+                    locators: None,
+                    links: vec![],
+                    link_weights: None,
+                    is_gateway: false,
+                },
+                LinkState {
+                    psid: u64::MAX,
+                    sn: 1,
+                    zid: Some(r1_zid),
+                    whatami: Some(WhatAmI::Router),
+                    locators: None,
+                    links: vec![1, sparse_psid],
+                    link_weights: None,
+                    is_gateway: false,
+                },
+                LinkState {
+                    psid: sparse_psid,
+                    sn: 1,
+                    zid: Some(r2_zid),
+                    whatami: Some(WhatAmI::Router),
+                    locators: None,
+                    links: vec![u64::MAX],
+                    link_weights: None,
+                    is_gateway: false,
+                },
+            ],
+            r1_zid,
+        );
+
+        assert_eq!(net.graph.node_count(), 3);
+        let link = net.get_link(link_id).unwrap();
+        assert_eq!(link.get_zid(&u64::MAX), Some(&r1_zid));
+        assert_eq!(link.get_zid(&sparse_psid), Some(&r2_zid));
+        assert_eq!(link.get_zid(&1), Some(&r0_zid));
+
+        // Subsequent update referencing u64::MAX without zid (lookup path)
+        net.link_states(
+            vec![LinkState {
+                psid: u64::MAX,
+                sn: 2,
+                zid: None,
+                whatami: Some(WhatAmI::Router),
+                locators: None,
+                links: vec![1, sparse_psid],
+                link_weights: None,
+                is_gateway: false,
+            }],
+            r1_zid,
+        );
+        let r1_idx = net.get_idx(&r1_zid).unwrap();
+        assert_eq!(net.graph[r1_idx].sn, 2);
+
+        // Disconnect removes the link cleanly
+        net.remove_link(&r1_zid);
+        assert!(net.get_link(link_id).is_none());
     }
 }
