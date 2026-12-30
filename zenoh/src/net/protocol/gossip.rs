@@ -11,7 +11,7 @@
 // Contributors:
 //   ZettaScale Zenoh Team, <zenoh@zettascale.tech>
 //
-use std::convert::TryInto;
+use std::{collections::HashMap, convert::TryInto};
 
 use petgraph::graph::NodeIndex;
 use vec_map::VecMap;
@@ -68,8 +68,8 @@ impl std::fmt::Debug for Node {
 pub(crate) struct Link {
     transport: TransportUnicast,
     zid: ZenohIdProto,
-    mappings: VecMap<ZenohIdProto>,
-    local_mappings: VecMap<u64>,
+    mappings: HashMap<u64, ZenohIdProto>,
+    local_mappings: HashMap<u64, u64>,
     remote_bound: Bound,
 }
 
@@ -79,26 +79,25 @@ impl Link {
         Link {
             transport,
             zid,
-            mappings: VecMap::new(),
-            local_mappings: VecMap::new(),
+            mappings: HashMap::new(),
+            local_mappings: HashMap::new(),
             remote_bound,
         }
     }
 
     #[inline]
     fn set_zid_mapping(&mut self, psid: u64, zid: ZenohIdProto) {
-        self.mappings.insert(psid.try_into().unwrap(), zid);
+        self.mappings.insert(psid, zid);
     }
 
     #[inline]
     fn get_zid(&self, psid: &u64) -> Option<&ZenohIdProto> {
-        self.mappings.get((*psid).try_into().unwrap())
+        self.mappings.get(psid)
     }
 
     #[inline]
     fn set_local_psid_mapping(&mut self, psid: u64, local_psid: u64) {
-        self.local_mappings
-            .insert(psid.try_into().unwrap(), local_psid);
+        self.local_mappings.insert(psid, local_psid);
     }
 }
 
@@ -159,8 +158,10 @@ impl Gossip {
         let zid = node.zid;
         let idx = self.graph.add_node(node);
         for link in self.links.values_mut() {
-            if let Some((psid, _)) = link.mappings.iter().find(|(_, p)| **p == zid) {
-                link.local_mappings.insert(psid, idx.index() as u64);
+            for (&psid, p) in &link.mappings {
+                if *p == zid {
+                    link.local_mappings.insert(psid, idx.index() as u64);
+                }
             }
         }
         idx
@@ -529,5 +530,115 @@ impl Gossip {
         }
 
         vec![]
+    }
+}
+
+#[cfg(all(test, feature = "test"))]
+mod tests {
+    use std::{mem, sync::Arc};
+
+    use futures::executor::block_on;
+    use zenoh_config::Config;
+    use zenoh_protocol::core::{Bound, WhatAmI, WhatAmIMatcher, ZenohIdProto};
+
+    use super::Gossip;
+    use crate::net::{
+        common::AutoConnect,
+        protocol::linkstate::LinkState,
+        runtime::{Runtime, RuntimeBuilder},
+    };
+
+    fn minimal_runtime(mode: WhatAmI) -> Runtime {
+        let mut config = Config::default();
+        config.set_mode(Some(mode)).unwrap();
+        config.listen.endpoints.set(vec![]).unwrap();
+        config.connect.endpoints.set(vec![]).unwrap();
+        config.scouting.multicast.set_enabled(Some(false)).unwrap();
+        config.adminspace.set_enabled(false).unwrap();
+        config.plugins_loading.set_enabled(false).unwrap();
+        block_on(
+            RuntimeBuilder::new(crate::api::config::Config(config))
+                .subregions(vec![])
+                .disable_async_tree_computation(true)
+                .build(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn test_gossip_link_states_handles_u64_max_and_sparse_psid() {
+        use zenoh_transport::unicast::test_helpers::mock_transport_unicast;
+
+        let p0_zid = "a0".parse::<ZenohIdProto>().unwrap();
+        let p1_zid = "a1".parse::<ZenohIdProto>().unwrap();
+        let p2_zid = "a2".parse::<ZenohIdProto>().unwrap();
+
+        let _runtime = minimal_runtime(WhatAmI::Peer);
+        let mut gossip = Gossip::new(
+            "[GossipTest]".to_string(),
+            p0_zid,
+            _runtime.clone(),
+            WhatAmIMatcher::empty(),
+            AutoConnect::disabled(),
+            false,
+        );
+
+        let (transport, transport_guard) =
+            mock_transport_unicast(p1_zid, WhatAmI::Peer, Arc::new(|_| {}));
+        mem::forget(transport_guard);
+        let link_id = gossip.add_link(transport, Bound::North);
+
+        let sparse_psid = 1_000_000_000u64;
+        gossip.link_states(
+            vec![
+                LinkState {
+                    psid: u64::MAX,
+                    sn: 1,
+                    zid: Some(p1_zid),
+                    whatami: Some(WhatAmI::Peer),
+                    locators: None,
+                    links: vec![],
+                    link_weights: None,
+                    is_gateway: false,
+                },
+                LinkState {
+                    psid: sparse_psid,
+                    sn: 1,
+                    zid: Some(p2_zid),
+                    whatami: Some(WhatAmI::Peer),
+                    locators: None,
+                    links: vec![],
+                    link_weights: None,
+                    is_gateway: false,
+                },
+            ],
+            p1_zid,
+            WhatAmI::Peer,
+        );
+
+        let link = gossip.links.get(link_id).unwrap();
+        assert_eq!(link.get_zid(&u64::MAX), Some(&p1_zid));
+        assert_eq!(link.get_zid(&sparse_psid), Some(&p2_zid));
+
+        // Follow-up lookup without zid
+        gossip.link_states(
+            vec![LinkState {
+                psid: u64::MAX,
+                sn: 2,
+                zid: None,
+                whatami: Some(WhatAmI::Peer),
+                locators: None,
+                links: vec![],
+                link_weights: None,
+                is_gateway: false,
+            }],
+            p1_zid,
+            WhatAmI::Peer,
+        );
+        let p1_idx = gossip.get_idx(&p1_zid).unwrap();
+        assert_eq!(gossip.graph[p1_idx].sn, 2);
+
+        gossip.remove_link(&p1_zid);
+        assert!(gossip.links.get(link_id).is_none());
     }
 }
