@@ -11,7 +11,7 @@
 // Contributors:
 //   ZettaScale Zenoh Team, <zenoh@zettascale.tech>
 //
-use std::{collections::hash_map, hash::Hash, mem, slice};
+use std::{collections::hash_map, hash::Hash, mem, slice, vec};
 
 /// Decides to fall back to a hashmap if the load factor is below 75%.
 ///
@@ -90,6 +90,17 @@ impl<K, V> IntHashMap<K, V> {
         match self {
             Self::Vec { vec, .. } => ValuesMut::Vec(vec.iter_mut()),
             Self::Map(map) => ValuesMut::Map(map.values_mut()),
+        }
+    }
+
+    #[inline]
+    pub fn drain(&mut self) -> Drain<'_, K, V> {
+        match self {
+            Self::Vec { vec, items } => {
+                *items = 0;
+                Drain::Vec(vec.drain(..))
+            }
+            Self::Map(map) => Drain::Map(map.drain()),
         }
     }
 }
@@ -282,6 +293,23 @@ impl<'a, K, V> Iterator for ValuesMut<'a, K, V> {
     fn next(&mut self) -> Option<Self::Item> {
         match self {
             Self::Vec(iter) => iter.by_ref().flatten().map(|(_, v)| v).next(),
+            Self::Map(iter) => iter.next(),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum Drain<'a, K, V> {
+    Vec(vec::Drain<'a, Option<(K, V)>>),
+    Map(hash_map::Drain<'a, K, V>),
+}
+impl<K, V> Iterator for Drain<'_, K, V> {
+    type Item = (K, V);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Vec(iter) => iter.by_ref().flatten().next(),
             Self::Map(iter) => iter.next(),
         }
     }

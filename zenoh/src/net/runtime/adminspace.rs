@@ -812,7 +812,7 @@ where
     let tables = &context.runtime.state.router.tables;
     let rtables = zread!(tables.tables);
     for res in f(&rtables) {
-        let key = prefix / keyexpr::new(res.0.expr()).unwrap();
+        let key = prefix / keyexpr::new(&*res.0.expr()).unwrap();
         if query.key_expr().intersects(&key) {
             let payload =
                 ZBytes::from(serde_json::to_string(&res.1).unwrap_or_else(|_| "{}".to_string()));
