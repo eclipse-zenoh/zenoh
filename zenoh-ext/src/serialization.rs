@@ -77,8 +77,28 @@ fn default_deserialize_n_uninit<'a, T: Deserialize>(
     in_place: &'a mut [MaybeUninit<T>],
     deserializer: &mut ZDeserializer,
 ) -> Result<&'a mut [T], ZDeserializeError> {
+    let mut initialized = 0;
     for t in in_place.iter_mut() {
-        t.write(T::deserialize(deserializer)?);
+        match T::deserialize(deserializer) {
+            Ok(value) => {
+                t.write(value);
+                initialized += 1;
+            }
+            Err(err) => {
+                // SAFETY: the first `initialized` slots hold valid `T`s
+                // written above; dropping them here prevents leaking the
+                // elements that were already read when a later element
+                // fails to deserialize. The remaining slots are still
+                // uninitialized and are not touched.
+                unsafe {
+                    std::ptr::drop_in_place(std::ptr::slice_from_raw_parts_mut(
+                        in_place.as_mut_ptr().cast::<T>(),
+                        initialized,
+                    ));
+                }
+                return Err(err);
+            }
+        }
     }
     // SAFETY: all members of the slices have been initialized
     Ok(unsafe { &mut *(in_place as *mut [MaybeUninit<T>] as *mut [T]) })
@@ -697,5 +717,39 @@ mod tests {
         );
         let vp: Vec<(&str, i16)> = vec![("s1", 10), ("s2", -10000)];
         check_binary_format!(vp, vec![2, 2, 115, 49, 10, 0, 2, 115, 50, 240, 216]);
+    }
+    #[test]
+    fn partial_deserialize_drops_read_elements() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static DROPS: AtomicUsize = AtomicUsize::new(0);
+        struct Counted(#[allow(dead_code)] String);
+        impl Drop for Counted {
+            fn drop(&mut self) {
+                DROPS.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        impl Deserialize for Counted {
+            fn deserialize(d: &mut ZDeserializer) -> Result<Self, ZDeserializeError> {
+                Ok(Counted(String::deserialize(d)?))
+            }
+        }
+        // Vec<String> of 3, truncated inside the third string.
+        let payload = z_serialize(&vec![
+            "aaaa".to_string(),
+            "bbbb".to_string(),
+            "cccc".to_string(),
+        ]);
+        let bytes = payload.to_bytes();
+        let truncated = ZBytes::from(&bytes[..bytes.len() - 2]);
+        DROPS.store(0, Ordering::SeqCst);
+        assert!(z_deserialize::<Vec<Counted>>(&truncated).is_err());
+        assert_eq!(DROPS.load(Ordering::SeqCst), 2, "Vec: read elements leaked");
+        DROPS.store(0, Ordering::SeqCst);
+        assert!(z_deserialize::<[Counted; 3]>(&truncated).is_err());
+        assert_eq!(
+            DROPS.load(Ordering::SeqCst),
+            2,
+            "array: read elements leaked"
+        );
     }
 }
