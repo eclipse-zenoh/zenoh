@@ -44,6 +44,10 @@
   /// (1250000 by default) and receive_window (unlimited by default) bound what the peer may send before this side reads it.
   /// These windows apply only to the streams of QUIC links, not to their datagrams.
   /// E.g. quic/192.168.0.1:7447#send_window=65536;stream_receive_window=32768
+  ///
+  /// For QUIC links, it is possible to select the congestion control algorithm: `cubic` (default) or `bbr`.
+  /// E.g. quic/192.168.0.1:7447#quic_congestion_control=bbr
+  /// It affects only what this side sends.
   connect: {
     /// timeout waiting for all endpoints connected (0: no retry, -1: infinite timeout)
     /// Accepts a single value (e.g. timeout_ms: 0)
@@ -115,6 +119,10 @@
   /// (1250000 by default) and receive_window (unlimited by default) bound what the peer may send before this side reads it.
   /// These windows apply only to the streams of QUIC links, not to their datagrams.
   /// E.g. quic/192.168.0.1:7447#send_window=65536;stream_receive_window=32768
+  ///
+  /// For QUIC links, it is possible to select the congestion control algorithm: `cubic` (default) or `bbr`.
+  /// E.g. quic/192.168.0.1:7447#quic_congestion_control=bbr
+  /// It affects only what this side sends.
   listen: {
     /// timeout waiting for all listen endpoints (0: no retry, -1: infinite timeout)
     /// Accepts a single value (e.g. timeout_ms: 0)

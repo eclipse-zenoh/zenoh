@@ -40,9 +40,10 @@ use crate::{
         get_negotiated_alpn, get_quic_addr, get_quic_host,
         plaintext::{PlainTextClientConfig, PlainTextServerConfig},
         socket::QuicSocketConfig,
-        QuicMtuConfig, QuicSegmentationOffloadConfig, QuicTransportConfigurator, QuicWindowConfig,
-        TlsClientConfig, TlsServerConfig, PROTOCOL_LEGACY, PROTOCOL_MIXED_REL,
-        PROTOCOL_MULTI_STREAM, PROTOCOL_MULTI_STREAM_MIXED_REL, PROTOCOL_SINGLE_STREAM,
+        QuicCongestionControlConfig, QuicMtuConfig, QuicSegmentationOffloadConfig,
+        QuicTransportConfigurator, QuicWindowConfig, TlsClientConfig, TlsServerConfig,
+        PROTOCOL_LEGACY, PROTOCOL_MIXED_REL, PROTOCOL_MULTI_STREAM,
+        PROTOCOL_MULTI_STREAM_MIXED_REL, PROTOCOL_SINGLE_STREAM,
     },
     LinkUnicast, NewLinkChannelSender,
 };
@@ -396,7 +397,8 @@ impl<F: AcceptorCallback> QuicServer<F> {
                 .configure_max_concurrent_streams(streams_conf.as_ref())
                 .configure_mtu(&QuicMtuConfig::try_from(&epconf)?)
                 .configure_segmentation_offload(&QuicSegmentationOffloadConfig::try_from(&epconf)?)
-                .configure_windows(&QuicWindowConfig::try_from(&epconf)?);
+                .configure_windows(&QuicWindowConfig::try_from(&epconf)?)
+                .configure_congestion_control(&QuicCongestionControlConfig::try_from(&epconf)?);
         }
         // Initialize the Endpoint
         let quic_endpoint = async {
@@ -576,7 +578,8 @@ impl QuicClient {
                 .configure_max_concurrent_streams(multistream.as_ref())
                 .configure_mtu(&QuicMtuConfig::try_from(&epconf)?)
                 .configure_segmentation_offload(&QuicSegmentationOffloadConfig::try_from(&epconf)?)
-                .configure_windows(&QuicWindowConfig::try_from(&epconf)?);
+                .configure_windows(&QuicWindowConfig::try_from(&epconf)?)
+                .configure_congestion_control(&QuicCongestionControlConfig::try_from(&epconf)?);
             client_config.transport_config(transport_config.into());
             client_config
         });
@@ -1030,5 +1033,114 @@ impl QuicStreams {
             }
             RecvStream::Accepted(recv) => Ok(recv),
         }
+    }
+}
+
+#[cfg(all(test, feature = "unsecure_quic"))]
+mod tests {
+    use super::*;
+
+    fn dummy_acceptor_params() -> QuicAcceptorParams<impl AcceptorCallback> {
+        let (tx, _rx) = flume::unbounded();
+        QuicAcceptorParams {
+            token: CancellationToken::new(),
+            manager: tx,
+            throttle_time: std::time::Duration::from_millis(10),
+            make_link: |_| unreachable!(),
+        }
+    }
+
+    async fn connect_pair(
+        server_params: &str,
+        client_params: &str,
+    ) -> (quinn::Connection, quinn::Connection) {
+        let server_ep: EndPoint = format!("udp/127.0.0.1:0{server_params}").parse().unwrap();
+        let server = QuicServerBuilder::new(&server_ep, dummy_acceptor_params())
+            .streamed(false)
+            .security(false)
+            .await
+            .unwrap();
+        let client_ep: EndPoint = format!("udp/{}{client_params}", server.local_addr)
+            .parse()
+            .unwrap();
+
+        let (server_conn, client) = tokio::join!(
+            async {
+                server
+                    .quic_acceptor
+                    .quic_endpoint
+                    .accept()
+                    .await
+                    .unwrap()
+                    .await
+                    .unwrap()
+            },
+            QuicClientBuilder::new(&client_ep)
+                .streamed(false)
+                .security(false),
+        );
+        (server_conn, client.unwrap().quic_conn.conn)
+    }
+
+    #[tokio::test]
+    async fn congestion_control_applied_to_connections() {
+        let (server_conn, client_conn) = connect_pair("", "").await;
+        assert!(server_conn
+            .congestion_state()
+            .into_any()
+            .is::<quinn::congestion::Cubic>());
+        assert!(client_conn
+            .congestion_state()
+            .into_any()
+            .is::<quinn::congestion::Cubic>());
+
+        let (server_conn, client_conn) = connect_pair(
+            "#quic_congestion_control=bbr",
+            "#quic_congestion_control=bbr",
+        )
+        .await;
+        assert!(server_conn
+            .congestion_state()
+            .into_any()
+            .is::<quinn::congestion::Bbr>());
+        assert!(client_conn
+            .congestion_state()
+            .into_any()
+            .is::<quinn::congestion::Bbr>());
+
+        let (server_conn, client_conn) = connect_pair(
+            "#quic_congestion_control=bbr",
+            "#quic_congestion_control=cubic",
+        )
+        .await;
+        assert!(server_conn
+            .congestion_state()
+            .into_any()
+            .is::<quinn::congestion::Bbr>());
+        assert!(client_conn
+            .congestion_state()
+            .into_any()
+            .is::<quinn::congestion::Cubic>());
+    }
+
+    #[tokio::test]
+    async fn congestion_control_rejects_invalid_value() {
+        let server_ep: EndPoint = "udp/127.0.0.1:0#quic_congestion_control=unknown"
+            .parse()
+            .unwrap();
+        assert!(QuicServerBuilder::new(&server_ep, dummy_acceptor_params())
+            .streamed(false)
+            .security(false)
+            .await
+            .is_err());
+
+        let client_ep: EndPoint = "udp/127.0.0.1:7447#quic_congestion_control=unknown"
+            .parse()
+            .unwrap();
+        assert!(QuicClientBuilder::new(&client_ep)
+            .streamed(false)
+            .security(false)
+            .await
+            .is_err());
     }
 }

@@ -88,6 +88,12 @@ pub const QUIC_STREAM_RECEIVE_WINDOW: &str = "stream_receive_window";
 /// integer; unlimited by default.
 pub const QUIC_RECEIVE_WINDOW: &str = "receive_window";
 
+// QUIC congestion control config
+/// Selects the QUIC congestion control algorithm for the link: `cubic` (default) or `bbr`.
+///
+/// It affects only what this side sends.
+pub const QUIC_CONGESTION_CONTROL: &str = "quic_congestion_control";
+
 #[derive(Default, Clone, Copy, Debug)]
 pub struct TlsConfigurator;
 
@@ -830,6 +836,34 @@ fn window(config: &Config, key: &str) -> ZResult<Option<u64>> {
     Ok(Some(bytes))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum QuicCongestionControl {
+    Cubic,
+    Bbr,
+}
+
+pub(crate) struct QuicCongestionControlConfig {
+    algorithm: Option<QuicCongestionControl>,
+}
+
+impl TryFrom<&Config<'_>> for QuicCongestionControlConfig {
+    type Error = zenoh_result::Error;
+
+    fn try_from(config: &Config) -> ZResult<Self> {
+        let algorithm = match config.get(QUIC_CONGESTION_CONTROL) {
+            None => None,
+            Some("cubic") => Some(QuicCongestionControl::Cubic),
+            Some("bbr") => Some(QuicCongestionControl::Bbr),
+            Some(v) => {
+                bail!(
+                    "could not parse QUIC endpoint's {QUIC_CONGESTION_CONTROL} value `{v}`: expected `cubic` or `bbr`"
+                );
+            }
+        };
+        Ok(Self { algorithm })
+    }
+}
+
 /// Helper wrapper for configuring QUIC transport
 pub(crate) struct QuicTransportConfigurator<'a>(pub(crate) &'a mut quinn::TransportConfig);
 
@@ -871,6 +905,26 @@ impl QuicTransportConfigurator<'_> {
         }
         if let Some(bytes) = windows.receive {
             self.0.receive_window(bytes);
+        }
+        self
+    }
+
+    pub(crate) fn configure_congestion_control(
+        self,
+        congestion_control: &QuicCongestionControlConfig,
+    ) -> Self {
+        match congestion_control.algorithm {
+            Some(QuicCongestionControl::Cubic) => {
+                self.0.congestion_controller_factory(Arc::new(
+                    quinn::congestion::CubicConfig::default(),
+                ));
+            }
+            Some(QuicCongestionControl::Bbr) => {
+                self.0.congestion_controller_factory(Arc::new(
+                    quinn::congestion::BbrConfig::default(),
+                ));
+            }
+            None => {}
         }
         self
     }
@@ -953,5 +1007,28 @@ mod tests {
         }
         // Past a QUIC variable-length integer's range.
         assert!(windows("quic/localhost:7447#stream_receive_window=4611686018427387904").is_err());
+    }
+
+    fn congestion_control(endpoint: &str) -> ZResult<Option<QuicCongestionControl>> {
+        let endpoint: EndPoint = endpoint.parse().unwrap();
+        QuicCongestionControlConfig::try_from(&endpoint.config()).map(|c| c.algorithm)
+    }
+
+    #[test]
+    fn congestion_control_config() {
+        assert_eq!(congestion_control("quic/localhost:7447").unwrap(), None);
+        assert_eq!(
+            congestion_control("quic/localhost:7447#quic_congestion_control=cubic").unwrap(),
+            Some(QuicCongestionControl::Cubic)
+        );
+        assert_eq!(
+            congestion_control("quic/localhost:7447#quic_congestion_control=bbr").unwrap(),
+            Some(QuicCongestionControl::Bbr)
+        );
+        assert!(
+            congestion_control("quic/localhost:7447#quic_congestion_control=new_reno").is_err()
+        );
+        assert!(congestion_control("quic/localhost:7447#quic_congestion_control=BBR").is_err());
+        assert!(congestion_control("quic/localhost:7447#quic_congestion_control=").is_err());
     }
 }
